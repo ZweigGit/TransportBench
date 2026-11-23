@@ -24,12 +24,6 @@ Three WIEN ingredients, adapted for operator learning:
 Before the DWT, airfoil-interior cells are filled by a harmonic (Laplacian)
 interpolation so the solid-body zeros do not inject artificial high
 frequencies (protocol validated in wavelet_decompose_reconstruct.ipynb).
-
-Parameter budget ~1M (v2, shared branch latent): trunk widths (35, 59, 151,
-352) coarse->fine give a ~4x parameter ladder (8493 / 34073 / 129489 /
-513600) at equal depth (4 SineLayers + linear output); one shared branch
-latent [674,192,192,192,192,396]; total 1,002,851. Every SineLayer omega is
-a learnable positive scalar exp(log_omega) initialized at 30.0.
 """
 
 import math
@@ -41,6 +35,8 @@ from pytorch_wavelets import DWTForward, DWTInverse
 
 # Coefficient grid shapes for db4/J=3/symmetric on 128x128, coarse -> fine.
 LEVEL_SHAPES_128 = ((22, 22), (22, 22), (37, 37), (67, 67))
+# Same for haar/J=3 (filter length 2: exact halving, no boundary growth).
+LEVEL_SHAPES_128_HAAR = ((16, 16), (16, 16), (32, 32), (64, 64))
 # Coefficients per query point per level: low = C, high = 3 subbands x C.
 OUT_DIMS = (4, 12, 12, 12)
 
@@ -59,14 +55,6 @@ class SineLayer(nn.Module):
 
     is_first: U(-1/in, 1/in); otherwise U(-sqrt(6/in)/w0, sqrt(6/in)/w0) so
     activations stay bounded while gradients to the weights are boosted.
-
-    learnable_omega: omega is a positive learnable scalar exp(log_omega)
-    initialized at omega_0 (weight bounds still use the initial value, as in
-    the trainable-omega Gabor layers of the WIEN source code). NOTE: on the
-    full c2f model this variant DIVERGED at epoch ~575 on the local run,
-    while the noc2f ablation under the same protocol did not -- pointing at
-    the coarse-to-fine cascade (cross-level gradient path), not at omega
-    itself, so learnable omega is kept as the default knob.
     """
 
     def __init__(self, in_features, out_features, is_first=False, omega_0=30.0,
@@ -140,12 +128,6 @@ class WIENDeepONet(nn.Module):
     l..L-1: its own grid for the loss, and the finer grids as conditioning
     inputs for the deeper trunks (each finer trunk is fed the coarse level's
     prediction at that finer trunk's own query points).
-
-    v2 changes (all trunks share ONE branch latent code; explicit affine
-    mapping between physical Task1 coordinates and the [-1,1] trunk space;
-    per-SineLayer learnable positive omega, init 30.0). Trunk widths default
-    to (35, 59, 151, 352): with the shared branch (317,196 params) this keeps
-    the ~4x parameter ladder (4.012/3.800/3.966) at 1,002,851 total.
     """
 
     def __init__(self, branch_dim=674, basis=32, trunk_widths=(35, 59, 151, 352),
@@ -159,6 +141,7 @@ class WIENDeepONet(nn.Module):
         self.J = J
         self.n_levels = J + 1
         self.basis = basis
+        self.first_omega = first_omega
         self.out_dims = OUT_DIMS  # fixed by C=4 and 3 DWT subbands
         # Curriculum (optional): per-level coefficient-loss weights glide
         # from coarse-heavy (w_l ~ r^(3-l), r = curriculum_r_max) at
@@ -266,7 +249,8 @@ class WIENDeepONet(nn.Module):
                     inp = grid.unsqueeze(0).expand(B, -1, -1)
                 else:
                     inp = torch.cat(
-                        [grid.unsqueeze(0).expand(B, -1, -1), coarse[g - l + 1]],
+                        [grid.unsqueeze(0).expand(B, -1, -1),
+                         coarse[g - l + 1].detach()],
                         dim=-1)
                 t = self.trunks[l](inp)  # (B, P_g, o*basis)
                 pred = (t.view(B, t.shape[1], o, self.basis) * w).sum(-1) + b
@@ -596,9 +580,14 @@ if __name__ == "__main__":
     assert tp_nc == [8493, 33837, 127677, 509376] and total_nc == 996579
     xb2 = torch.randn(2, 674)
     expect = [(2, 484, 4), (2, 484, 12), (2, 1369, 12), (2, 4489, 12)]
-    for name, m in [("gelu", m_gelu), ("noc2f", m_nc)]:
+    m_det = WIENDeepONet(use_c2f=True)
+    for name, m in [("gelu", m_gelu), ("noc2f", m_nc), ("c2f_detach", m_det)]:
         ps = m(xb2)
         assert [tuple(p.shape) for p in ps] == expect, name
         f = m.predict_field(xb2)
         assert f.shape == (2, 4, 128, 128), name
+    # identical param count to plain c2f (detach is input-side only)
+    tp_sc = [sum(p.numel() for p in t.parameters()) for t in m_det.trunks]
+    assert sum(tp_sc) + sum(p.numel() for p in m_det.branch_net.parameters()) \
+        == 1002851
     print("ALL SELF-CHECKS PASSED")

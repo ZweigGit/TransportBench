@@ -21,16 +21,15 @@ from model_c_hyperdeeponet import c_HyperDeepONet
 from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
 from model_wavelet_deeponet import WaveletDeepONet
-from model_residual_fusion_wavelet_deeponet import Residual_Fusion_Wavelet_DeepONet
 from model_mwavelet_deeponet import MwaveletDeepONet
 from model_wien_deeponet import WIENDeepONet
-from model_wien_serial_deeponet import WIENSerialDeepONet
+from model_wien_fusion_deeponet import WIENFusionDeepONet
 from data_loader import AirfoilDataset
 
 def get_args():
     parser = argparse.ArgumentParser(description="Evaluation Script for Task I: Airfoil Flow")
     parser.add_argument('--model', type=str, required=True,
-                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'hyper_wavelet_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'wavelet_deeponet', 'residual_fusion_wavelet_deeponet', 'mwavelet_deeponet', 'wien_deeponet', 'wien_deeponet_gelu', 'wien_deeponet_noc2f', 'wien_serial_deeponet', 'wien_serial_deeponet_noc2f'],
+                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'hyper_wavelet_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'wavelet_deeponet', 'mwavelet_deeponet', 'wien_deeponet', 'wien_fusion_deeponet'],
                         help='Choose the baseline model to evaluate')
     parser.add_argument('--data_path', type=str, default=None,
                         help='Path to dataset (default: <repo>/data/airfoil_unified_128x128.pt)')
@@ -118,13 +117,6 @@ def main():
         model = WaveletDeepONet(branch_dim=674, trunk_dim=2, branch_hidden=204,
                                 trunk_hidden=256, branch_depth=5, trunk_depth=5,
                                 basis_size=128, w0=3.0, s0=3.0)
-    elif args.model == 'residual_fusion_wavelet_deeponet':
-        # 1,006,828 real dof (~1.01M budget); residual-fusion branch + complex Gabor
-        # trunk, both width 235 (elementwise gate forces equal widths; complex = 2 dof)
-        model = Residual_Fusion_Wavelet_DeepONet(branch_dim=674, trunk_dim=2,
-                                                 hidden_dim=235, trunk_hidden=235,
-                                                 num_outputs=4, depth=5,
-                                                 basis_size=128, w0=3.0, s0=3.0)
     elif args.model == 'mwavelet_deeponet':
         # 1,002,436 real dof (~1.00M budget); multi-branch real-Gabor trunk
         # (w0s=[0,5,10,15], s0=1.0 shared), branch 256/4 as in Task4 port
@@ -132,44 +124,36 @@ def main():
                                  trunk_hidden=198, branch_depth=4, trunk_depth=4,
                                  basis_size=128, s0=1.0, w0s=[0.0, 5.0, 10.0, 15.0])
     elif args.model == 'wien_deeponet':
-        # v2: 1,002,851 params. train.py flips this model between the full
-        # c2f cascade and the noc2f ablation, so infer use_c2f from the
-        # checkpoint: trunk-1 first layer in_features is 2 (coords only) vs 6
-        # (coords + low-freq coefficients).
         probe = torch.load(ckpt_path, map_location='cpu')
         use_c2f = probe['trunks.1.net.0.linear.weight'].shape[1] != 2
         has_lw = 'trunks.0.net.0.log_omega' in probe
-        print(f"Inferred use_c2f={use_c2f}, learnable_omega={has_lw} from {ckpt_path}")
+        grid_shapes = tuple(
+            (int(round(probe[f'grid_{l}'].shape[0] ** 0.5)),) * 2
+            for l in range(4))
+        wavelet = 'haar' if grid_shapes[0][0] == 16 else 'db4'
+        print(f"Inferred use_c2f={use_c2f}, learnable_omega={has_lw}, "
+              f"wavelet={wavelet} from {ckpt_path}")
         model = WIENDeepONet(branch_dim=674, basis=32, trunk_widths=(35, 59, 151, 352),
-                             trunk_layers=4, use_c2f=use_c2f, learnable_omega=has_lw)
+                             trunk_layers=4, use_c2f=use_c2f, learnable_omega=has_lw,
+                             wavelet=wavelet, grid_shapes=grid_shapes)
         del probe
-    elif args.model.startswith('wien_serial'):
-        # Per-scale (branch, trunk) pairs; widths were reworked once
-        # (c07ddc3) without touching this file, so infer the full config
-        # from the checkpoint: trunk_l / branch_l widths from the first
-        # layer weights, use_c2f from trunk-1 first layer in_features
-        # (2 = coords-only, 6 = coords + low-freq coeffs), learnable_omega
-        # from the presence of log_omega tensors.
+    elif args.model == 'wien_fusion_deeponet':
         probe = torch.load(ckpt_path, map_location='cpu')
         trunk_widths = tuple(probe[f'trunks.{i}.net.0.linear.weight'].shape[0]
                              for i in range(4))
-        branch_widths = tuple(probe[f'branch_nets.{i}.0.weight'].shape[0]
-                              for i in range(4))
         use_c2f = probe['trunks.1.net.0.linear.weight'].shape[1] != 2
-        has_lw = 'trunks.0.net.0.log_omega' in probe
-        print(f"Inferred trunk_widths={trunk_widths}, branch_widths={branch_widths}, "
-              f"use_c2f={use_c2f}, learnable_omega={has_lw} from {ckpt_path}")
-        model = WIENSerialDeepONet(
-            branch_dim=674, basis=32, trunk_widths=trunk_widths,
-            branch_widths=branch_widths,
-            trunk_layers=4, use_c2f=use_c2f, learnable_omega=has_lw)
+        grid_shapes = tuple(
+            (int(round(probe[f'grid_{l}'].shape[0] ** 0.5)),) * 2
+            for l in range(4))
+        wavelet = 'haar' if grid_shapes[0][0] == 16 else 'db4'
+        print(f"Inferred trunk_widths={trunk_widths}, use_c2f={use_c2f}, "
+              f"wavelet={wavelet} from {ckpt_path}")
+        model = WIENFusionDeepONet(branch_dim=674, basis=32,
+                                    trunk_widths=trunk_widths,
+                                    trunk_layers=4, use_c2f=use_c2f,
+                                    learnable_omega=False,
+                                    wavelet=wavelet, grid_shapes=grid_shapes)
         del probe
-    elif args.model == 'wien_deeponet_gelu':
-        model = WIENDeepONet(branch_dim=674, basis=32, trunk_widths=(35, 59, 151, 352),
-                             trunk_layers=4, activation='gelu')
-    elif args.model == 'wien_deeponet_noc2f':
-        model = WIENDeepONet(branch_dim=674, basis=32, trunk_widths=(35, 59, 151, 352),
-                             trunk_layers=4, use_c2f=False)
 
     model = model.to(device)
     
@@ -209,8 +193,7 @@ def main():
                 x_branch, x_trunk, y = batch[0].to(device), batch[1].to(device), batch[2].to(device)
                 batch_size = x_branch.shape[0]
 
-                if args.model.startswith('wien_deeponet') or \
-                        args.model.startswith('wien_serial'):
+                if args.model.startswith('wien_'):
                     # IDWT reconstruction of the predicted coefficients
                     pred = model.predict_field(x_branch[0:1])       # (1, 4, 128, 128)
                     pred = pred[0].permute(1, 2, 0).reshape(-1, 4).unsqueeze(0)

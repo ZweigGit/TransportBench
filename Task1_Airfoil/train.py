@@ -25,17 +25,17 @@ from model_c_hyperdeeponet import c_HyperDeepONet
 from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
 from model_wavelet_deeponet import WaveletDeepONet
-from model_residual_fusion_wavelet_deeponet import Residual_Fusion_Wavelet_DeepONet
 from model_mwavelet_deeponet import MwaveletDeepONet
-from model_wien_deeponet import WIENDeepONet, build_or_load_coef_cache
-from model_wien_serial_deeponet import WIENSerialDeepONet
+from model_wien_deeponet import (WIENDeepONet, build_or_load_coef_cache,
+                                 LEVEL_SHAPES_128_HAAR)
+from model_wien_fusion_deeponet import WIENFusionDeepONet
 # Import custom Dataset
 from data_loader import AirfoilDataset
 
 def get_args():
     parser = argparse.ArgumentParser(description="TransportBench - Task I: Airfoil Flow")
     parser.add_argument('--model', type=str, required=True,
-                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'hyper_wavelet_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'wavelet_deeponet', 'residual_fusion_wavelet_deeponet', 'mwavelet_deeponet', 'wien_deeponet', 'wien_deeponet_gelu', 'wien_deeponet_noc2f', 'wien_serial_deeponet', 'wien_serial_deeponet_noc2f'],
+                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'hyper_wavelet_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'wavelet_deeponet', 'mwavelet_deeponet', 'wien_deeponet', 'wien_fusion_deeponet'],
                         help='Choose the baseline model')
     parser.add_argument('--epochs', type=int, default=2500, help='Number of training epochs')
     parser.add_argument('--batch_size', type=int, default=32, help='Batch size')
@@ -146,13 +146,6 @@ def main():
         model = WaveletDeepONet(branch_dim=674, trunk_dim=2, branch_hidden=204,
                                 trunk_hidden=256, branch_depth=5, trunk_depth=5,
                                 basis_size=128, w0=3.0, s0=3.0)
-    elif args.model == 'residual_fusion_wavelet_deeponet':
-        # 1,006,828 real dof (~1.01M budget); residual-fusion branch + complex Gabor
-        # trunk, both width 235 (elementwise gate forces equal widths; complex = 2 dof)
-        model = Residual_Fusion_Wavelet_DeepONet(branch_dim=674, trunk_dim=2,
-                                                 hidden_dim=235, trunk_hidden=235,
-                                                 num_outputs=4, depth=5,
-                                                 basis_size=128, w0=3.0, s0=3.0)
     elif args.model == 'mwavelet_deeponet':
         # 1,002,436 real dof (~1.00M budget); multi-branch real-Gabor trunk
         # (w0s=[0,5,10,15], s0=1.0 shared), branch 256/4 as in Task4 port
@@ -160,33 +153,31 @@ def main():
                                  trunk_hidden=198, branch_depth=4, trunk_depth=4,
                                  basis_size=128, s0=2.0, w0s=[0.0, 5.0, 10.0, 15.0])
     elif args.model == 'wien_deeponet':
-        # noc2f configuration (use_c2f=False) + fixed SIREN omegas;
+        # full c2f cascade (detach hardwired) + fixed SIREN omegas, haar DWT
         model = WIENDeepONet(branch_dim=674, basis=32, trunk_widths=(35, 59, 151, 352),
-                             trunk_layers=4, use_c2f=False, learnable_omega=False,
-                             curriculum=True)
-    elif args.model in ('wien_serial_deeponet', 'wien_serial_deeponet_noc2f'):
-        # Per-scale (branch, trunk) pairs trained stage-by-stage coarse ->
-        # fine; branch hidden 64x4 UNIFORM across levels, trunk widths
-        # (103, 122, 190, 289) = ~2x PARAMETER ladder (45.8k/92.0k/185.1k/
-        # 367.1k, ratios 2.04/1.99/1.98), 999,570 total, fixed SIREN omegas 30
-        model = WIENSerialDeepONet(
-            branch_dim=674, basis=32, trunk_widths=(103, 122, 190, 289),
-            branch_widths=(64, 64, 64, 64),
-            trunk_layers=4, learnable_omega=False,
-            use_c2f=(args.model == 'wien_serial_deeponet'))
+                             trunk_layers=4, use_c2f=True, learnable_omega=False,
+                             curriculum=False, wavelet='haar',
+                             grid_shapes=LEVEL_SHAPES_128_HAAR)
+    elif args.model == 'wien_fusion_deeponet':
+        # Layerwise residual branch->trunk fusion (zero-init gates), haar
+        # DWT; 995,227 params (noc2f config)
+        model = WIENFusionDeepONet(branch_dim=674, basis=32, trunk_widths=(24, 41, 103, 239),
+                                    trunk_layers=4, use_c2f=True, learnable_omega=False,
+                                    wavelet='haar', grid_shapes=LEVEL_SHAPES_128_HAAR)
 
     model = model.to(device)
     print(f"Model Parameters: {sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters()) / 1e6:.2f} M")
 
     # WIEN-DeepONet trains in wavelet-coefficient space: precompute the
     # harmonic-fill + DWT coefficient targets (train-set normalized) once.
-    # All wien variants share the same cache (identical wavelet protocol).
+    # All wien models use the haar protocol (shared cache).
     wien_targets = None
     serial_stages = None
-    if args.model.startswith('wien_deeponet') or args.model.startswith('wien_serial'):
+    if args.model.startswith('wien_'):
         cache = build_or_load_coef_cache(
-            args.data_path, os.path.join('output', 'wien_deeponet', 'coef_cache.pt'),
-            device=device)
+            args.data_path, os.path.join('output', 'wien_deeponet',
+                                         'coef_cache_haar.pt'),
+            wavelet='haar', device=device)
         model.load_coeff_stats(cache)
         wien_targets = cache['targets']  # list of (N, P_l, o_l) normalized
     if args.model.startswith('wien_serial'):
@@ -235,12 +226,7 @@ def main():
                 pred = model(x)
                 mask = x[:, 0:1, :, :] # Extract geometry mask
                 loss = ((pred - y) ** 2 * mask).sum() / (mask.sum() * 4)  # fluid-only MSE, matches eval
-            elif args.model.startswith('wien_deeponet') or \
-                    args.model.startswith('wien_serial'):
-                # Coefficient-space MSE against the cached normalized targets;
-                # chunked forward/backward (grad accumulation) to bound memory.
-                # Serial model: loss on ALL levels (frozen pairs contribute
-                # constants; the active pair gets the gradient).
+            elif args.model.startswith('wien_'):
                 batch_indices, x_branch = batch[0], batch[1].to(device)
                 orig = torch.tensor([train_data.indices[i] for i in batch_indices.tolist()])
                 tgt = [t[orig].to(device) for t in wien_targets]
@@ -300,8 +286,7 @@ def main():
                     pred = model(x)
                     mask = x[:, 0:1, :, :]
                     loss = ((pred - y) ** 2 * mask).sum() / (mask.sum() * 4)  # fluid-only MSE, matches eval
-                elif args.model.startswith('wien_deeponet') or \
-                        args.model.startswith('wien_serial'):
+                elif args.model.startswith('wien_'):
                     # Checkpoint selection metric: reconstructed-field fluid-only
                     # MSE (same protocol as every other model)
                     batch_indices, x_branch, x_trunk, y = batch
