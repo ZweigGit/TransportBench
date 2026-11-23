@@ -29,11 +29,6 @@ Crucially, this directory implements an **Ablation Study** to test the "Cure vs.
   vacuum cells excluded. They are **not** physical units and are not comparable across Tasks I–III.
   **Metrics from checkpoints trained before 2026-11-11 are not comparable to current ones**: those
   models consumed a linear-rho target and different normalizer stats.
-- WIEN-DeepONet additionally (a) harmonically fills the vacuum cells of each encoded target before
-  its DWT (pre-factorized Laplace solve, `harmonic_fill` in `wavelet_haar.py`), (b) trains solely on
-  per-band coefficient relative MSE masked to coefficients whose whole filter support is fluid
-  (`support_masks`), and (c) uses symmetric boundary extension in every DWT/IDWT (no circular
-  wrap-around between the two domain ends).
 
 ## 🚀 Quick Start
 

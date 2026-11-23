@@ -1,4 +1,4 @@
-"""Differentiable 2D DWT/IDWT with ragged sizes (the WIEN-DeepONet stack).
+"""Differentiable 2D DWT/IDWT with ragged sizes.
 
 wavelet='haar' uses a hand-written orthonormal fast path (analysis and
 synthesis both scaled by 1/2, so ||coeffs|| == ||x|| and IDWT(DWT(x)) == x
@@ -10,7 +10,7 @@ reconstruction; the mirror carries its own boundary coefficients, so db-N
 bands are slightly larger than half size (e.g. 17x384 -> 12x195 -> 9x101 for
 db4). The hw list returned by dwt2_stack records those shapes.
 
-Scale indexing (matches the WIEN-DeepONet design doc): A_j has shape
+Scale indexing: A_j has shape
 hw[j] with hw[j] = the j-th DWT low-pass shape; D_j has the SAME shape as
 A_j; Ds[0] is the COARSEST band D_J and Ds[-1] the finest D_1.
 """

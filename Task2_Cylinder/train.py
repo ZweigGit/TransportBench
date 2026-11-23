@@ -24,12 +24,13 @@ from model_residual_fusion_deeponet_phi import Residual_Fusion_DeepONet_Phi
 from model_wavelet_deeponet import WaveletDeepONet
 from model_wien_deeponet import (WIENDeepONet, build_or_load_coef_cache,
                                  LEVEL_SHAPES_192_DB4)
+from model_wien_fusion_deeponet import WIENFusionDeepONet
 from data_loader import CylinderDataset
 
 def get_args():
     parser = argparse.ArgumentParser(description="TransportBench - Task II: Cylinder Flow")
     parser.add_argument('--model', type=str, required=True,
-                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wavelet_deeponet', 'wien_deeponet'],
+                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wavelet_deeponet', 'wien_deeponet', 'wien_fusion_deeponet'],
                         help='Choose the baseline model')
     parser.add_argument('--epochs', type=int, default=2500, help='Number of training epochs')
     parser.add_argument('--batch_size', type=int, default=48, help='Batch size')
@@ -68,7 +69,7 @@ def main():
 
     # Determine data loading mode: grid-based vs coordinate-based
     data_mode = 'grid' if args.model in ['fno', 'unet', 'vit', 'ae'] else 'deeponet'
-    if args.model == 'wien_deeponet':
+    if args.model.startswith('wien_'):
         data_mode = 'wien'
 
     dataset = CylinderDataset(args.data_path, mode=data_mode)
@@ -129,15 +130,19 @@ def main():
         # switch: wavelet='db4' + grid_shapes=LEVEL_SHAPES_192_DB4 (band
         # grids (22,30)x2/(37,53)/(67,99)); param count is wavelet-independent.
         model = WIENDeepONet(use_c2f=False, wavelet='db4', grid_shapes=LEVEL_SHAPES_192_DB4)
+    elif args.model == 'wien_fusion_deeponet':
+        # Layerwise residual branch->trunk fusion (zero-init gates), haar
+        # + noc2f = Task1 family best recipe; 998,843 params
+        model = WIENFusionDeepONet(use_c2f=False, wavelet='db4', grid_shapes=LEVEL_SHAPES_192_DB4)
 
     model = model.to(device)
     print(f"Model Parameters: {sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters()) / 1e6:.2f} M")
 
-    # WIEN-DeepONet trains in wavelet-coefficient space: precompute the
+    # WIEN family trains in wavelet-coefficient space: precompute the
     # harmonic-fill + DWT coefficient targets (train-set normalized) once.
     # Cache name/fingerprint follow the wavelet set in the factory above.
     wien_targets = None
-    if args.model == 'wien_deeponet':
+    if args.model.startswith('wien_'):
         wav = model.wavelet_cfg['wave']
         cache = build_or_load_coef_cache(
             args.data_path,

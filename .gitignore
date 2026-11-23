@@ -7,6 +7,7 @@ data/
 *.pt
 *.h5
 *.mat
+*.html
 
 __pycache__/
 *.pyc
