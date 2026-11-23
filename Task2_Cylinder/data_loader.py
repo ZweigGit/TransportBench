@@ -49,7 +49,14 @@ class CylinderDataset(Dataset):
             coords = self.grid_coords[idx].permute(2, 0, 1)
             x_input = torch.cat([kn_ma, coords], dim=0)  # [4, H, W]
             return x_input, target
-        
+
+        elif self.mode == 'wien':
+            # WIEN-DeepONet: dataset index (coefficient targets live in a
+            # precomputed cache) + branch input + flat target for eval loss.
+            # Flatten from flow_label (H, W, C) directly: `target` above is
+            # permuted C-first and reshaping it would scramble the rows.
+            return idx, self.input_params[idx], self.flow_label[idx].reshape(-1, 4)
+
         elif self.mode == 'point':
             # Point mode for Point Transformer
             kn_ma = self.input_params[idx].view(2, 1, 1).expand(-1, self.H, self.W)

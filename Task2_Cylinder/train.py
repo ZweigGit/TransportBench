@@ -22,12 +22,14 @@ from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
 from model_residual_fusion_deeponet_phi import Residual_Fusion_DeepONet_Phi
 from model_wavelet_deeponet import WaveletDeepONet
+from model_wien_deeponet import (WIENDeepONet, build_or_load_coef_cache,
+                                 LEVEL_SHAPES_192_DB4)
 from data_loader import CylinderDataset
 
 def get_args():
     parser = argparse.ArgumentParser(description="TransportBench - Task II: Cylinder Flow")
     parser.add_argument('--model', type=str, required=True,
-                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wavelet_deeponet'],
+                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wavelet_deeponet', 'wien_deeponet'],
                         help='Choose the baseline model')
     parser.add_argument('--epochs', type=int, default=2500, help='Number of training epochs')
     parser.add_argument('--batch_size', type=int, default=48, help='Batch size')
@@ -40,7 +42,7 @@ def get_args():
         # Resolve relative to this script, so the default works from any CWD
         # (the shared datasets live in <repo>/data, one level above this task).
         here = os.path.dirname(os.path.abspath(__file__))
-        args.data_path = os.path.join(here, '..', 'data', 'cylinder_full_2400.pt')
+        args.data_path = os.path.join(here, '..', 'data', 'cylinder_full_225.pt')
     return args
 
 def main():
@@ -66,6 +68,8 @@ def main():
 
     # Determine data loading mode: grid-based vs coordinate-based
     data_mode = 'grid' if args.model in ['fno', 'unet', 'vit', 'ae'] else 'deeponet'
+    if args.model == 'wien_deeponet':
+        data_mode = 'wien'
 
     dataset = CylinderDataset(args.data_path, mode=data_mode)
     train_size = int(0.8 * len(dataset))
@@ -120,9 +124,27 @@ def main():
         model = WaveletDeepONet(branch_dim=2, trunk_dim=2, branch_hidden=256,
                                 trunk_hidden=256, branch_depth=5, trunk_depth=5,
                                 basis_size=128, w0=3.0, s0=3.0)
+    elif args.model == 'wien_deeponet':
+        # Task1 WIEN port, Task2 domain baked into the defaults. Wavelet
+        # switch: wavelet='db4' + grid_shapes=LEVEL_SHAPES_192_DB4 (band
+        # grids (22,30)x2/(37,53)/(67,99)); param count is wavelet-independent.
+        model = WIENDeepONet(use_c2f=False, wavelet='db4', grid_shapes=LEVEL_SHAPES_192_DB4)
 
     model = model.to(device)
     print(f"Model Parameters: {sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters()) / 1e6:.2f} M")
+
+    # WIEN-DeepONet trains in wavelet-coefficient space: precompute the
+    # harmonic-fill + DWT coefficient targets (train-set normalized) once.
+    # Cache name/fingerprint follow the wavelet set in the factory above.
+    wien_targets = None
+    if args.model == 'wien_deeponet':
+        wav = model.wavelet_cfg['wave']
+        cache = build_or_load_coef_cache(
+            args.data_path,
+            os.path.join('output', 'wien_deeponet', f'coef_cache_{wav}.pt'),
+            wavelet=wav, device=device)
+        model.load_coeff_stats(cache)
+        wien_targets = cache['targets']  # list of (N, P_l, o_l), normalized
 
     optimizer = optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
     # Paper: no scheduler for Tasks I-III
@@ -147,6 +169,29 @@ def main():
                 x, y = batch[0].to(device), batch[1].to(device)
                 pred = model(x)
                 loss = torch.nn.functional.mse_loss(pred[:, :, fluid_2d], y[:, :, fluid_2d])
+            elif data_mode == 'wien':
+                # Coefficient-space MSE against cached normalized targets;
+                # chunked forward/backward to bound activation memory.
+                batch_idx = batch[0]
+                x_branch = batch[1].to(device)
+                tgt = [t[batch_idx].to(device) for t in wien_targets]
+                B = x_branch.shape[0]
+                loss_val = 0.0
+                for s in range(0, B, 8):
+                    e = min(s + 8, B)
+                    preds = model(x_branch[s:e])
+                    chunk = model.level_loss(
+                        preds, [t[s:e] for t in tgt],
+                        progress=epoch / max(1, args.epochs - 1))
+                    (chunk * (e - s) / B).backward()
+                    loss_val += chunk.item() * (e - s) / B
+                # The c2f cascade can ignite (Task1 probe_wien_grad): cap
+                # the step norm so a heavy-tailed gradient cannot catapult
+                # the weights. Healthy norms are far below the cap.
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                train_loss_acc += loss_val
+                continue  # backward/step/accumulate already done above
             else:
                 x_branch, x_trunk, y = batch[0].to(device), batch[1].to(device), batch[2].to(device)
                 x_branch = x_branch[:, :2]  # (Kn, Ma)
@@ -170,6 +215,14 @@ def main():
                     x, y = batch[0].to(device), batch[1].to(device)
                     pred = model(x)
                     loss = torch.nn.functional.mse_loss(pred[:, :, fluid_2d], y[:, :, fluid_2d])
+                elif data_mode == 'wien':
+                    # Checkpoint selection metric: reconstructed-field
+                    # fluid-only MSE (same protocol as every other model)
+                    x_branch = batch[1].to(device)
+                    y = batch[2].to(device)
+                    pred = model.predict_field(x_branch)  # (B, 4, H, W)
+                    pred = pred.permute(0, 2, 3, 1).reshape(y.shape[0], -1, 4)
+                    loss = torch.nn.functional.mse_loss(pred[:, fluid], y[:, fluid])
                 else:
                     x_branch, x_trunk, y = batch[0].to(device), batch[1].to(device), batch[2].to(device)
                     x_branch = x_branch[:, :2]

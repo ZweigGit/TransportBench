@@ -21,12 +21,13 @@ from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
 from model_residual_fusion_deeponet_phi import Residual_Fusion_DeepONet_Phi
 from model_wavelet_deeponet import WaveletDeepONet
+from model_wien_deeponet import (WIENDeepONet, EXPECTED_SHAPES)
 from data_loader import CylinderDataset
 
 def get_args():
     parser = argparse.ArgumentParser(description="Evaluation Script for Task II: Cylinder Flow")
     parser.add_argument('--model', type=str, required=True,
-                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wavelet_deeponet'],
+                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wavelet_deeponet', 'wien_deeponet'],
                         help='Choose the baseline model to evaluate')
     parser.add_argument('--data_path', type=str, default=None,
                         help='Path to dataset (default: <repo>/data/cylinder_full_2400.pt)')
@@ -38,7 +39,7 @@ def get_args():
         # Resolve relative to this script, so the default works from any CWD
         # (the shared datasets live in <repo>/data, one level above this task).
         here = os.path.dirname(os.path.abspath(__file__))
-        args.data_path = os.path.join(here, '..', 'data', 'cylinder_full_2400.pt')
+        args.data_path = os.path.join(here, '..', 'data', 'cylinder_full_225.pt')
     return args
 
 def main():
@@ -53,6 +54,8 @@ def main():
 
     # 1. Load test dataset
     data_mode = 'grid' if args.model in ['fno', 'unet', 'vit', 'ae'] else 'deeponet'
+    if args.model == 'wien_deeponet':
+        data_mode = 'wien'  # (idx, branch, target): same contract as train.py
     dataset = CylinderDataset(args.data_path, mode=data_mode)
     train_size = int(0.8 * len(dataset))
     test_size = len(dataset) - train_size
@@ -104,6 +107,19 @@ def main():
         model = WaveletDeepONet(branch_dim=2, trunk_dim=2, branch_hidden=256,
                                 trunk_hidden=256, branch_depth=5, trunk_depth=5,
                                 basis_size=128, w0=3.0, s0=3.0)
+    elif args.model == 'wien_deeponet':
+        # Config lives in the defaults; infer use_c2f and the wavelet from
+        # the checkpoint (level-1 trunk input width; grid_0 size: haar 384
+        # vs db4 660). haar/noc2f only if no checkpoint exists yet.
+        ckpt_guess = args.checkpoint or os.path.join('output', args.model, 'best_model.pth')
+        wav, shapes, use_c2f = 'haar', EXPECTED_SHAPES['haar'], True
+        if os.path.exists(ckpt_guess):
+            sd = torch.load(ckpt_guess, map_location='cpu', weights_only=True)
+            use_c2f = sd['trunks.1.net.0.linear.weight'].shape[1] > 2
+            g0 = sd.get('grid_0')
+            if g0 is not None and g0.shape[0] == 660:
+                wav, shapes = 'db4', EXPECTED_SHAPES['db4']
+        model = WIENDeepONet(use_c2f=use_c2f, wavelet=wav, grid_shapes=shapes)
 
     model = model.to(device)
 
@@ -145,6 +161,12 @@ def main():
                 x, y = batch[0].to(device), batch[1].to(device)
                 pred = model(x)
                 y_m, pred_m = y[:, :, fluid_2d], pred[:, :, fluid_2d]
+            elif data_mode == 'wien':
+                x_branch, y = batch[1].to(device), batch[2].to(device)
+                # IDWT reconstruction (B, 4, H, W) -> flat (B, H*W, 4)
+                pred = model.predict_field(x_branch).permute(
+                    0, 2, 3, 1).reshape(y.shape[0], -1, 4)
+                y_m, pred_m = y[:, fluid], pred[:, fluid]
             else:
                 x_branch, x_trunk, y = batch[0].to(device), batch[1].to(device), batch[2].to(device)
                 x_branch = x_branch[:, :2]
