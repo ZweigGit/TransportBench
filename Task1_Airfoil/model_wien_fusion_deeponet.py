@@ -13,16 +13,36 @@ from model_wien_deeponet import (
 )
 
 
+class LearnableAct(nn.Module):
+    """Residual_Fusion_DeepONet's learnable activation, ported verbatim:
+
+        act(10*a*z + c) + 10*a1*sin(10*F1*z + c1)
+
+    with one scalar set per layer. a1=0 init: starts as GELU(z + 0.1); the
+    sine branch only grows in if the optimizer wants it. Five params/layer,
+    so the ~1M budget is unchanged for all practical purposes."""
+
+    def __init__(self):
+        super().__init__()
+        self.a = nn.Parameter(torch.tensor(0.1))
+        self.c = nn.Parameter(torch.tensor(0.1))
+        self.a1 = nn.Parameter(torch.tensor(0.0))
+        self.F1 = nn.Parameter(torch.tensor(0.1))
+        self.c1 = nn.Parameter(torch.tensor(0.0))
+        self.base = nn.GELU()
+
+    def forward(self, z):
+        return self.base(10.0 * self.a * z + self.c) + \
+            10.0 * self.a1 * torch.sin(10.0 * self.F1 * z + self.c1)
+
+
 class FusionLevelTrunk(nn.Module):
     """Per-level SIREN trunk with layerwise fusion-gating inputs.
     """
 
     def __init__(self, in_features, out_features, hidden_features, hidden_layers,
-                 first_omega=30.0, hidden_omega=30.0, learnable_omega=False,
-                 learnable_act=False):
+                 first_omega=30.0, hidden_omega=30.0, learnable_omega=False):
         super().__init__()
-        assert not (learnable_act and learnable_omega), \
-            "learnable_act bypasses the SineLayer forward (omega unused)"
         layers = [SineLayer(in_features, hidden_features, is_first=True,
                             omega_0=first_omega, learnable_omega=learnable_omega)]
         for _ in range(hidden_layers - 1):
@@ -35,34 +55,13 @@ class FusionLevelTrunk(nn.Module):
             final.weight.uniform_(-bound, bound)
         layers.append(final)
         self.net = nn.ModuleList(layers)
-        # gates are built by the parent (FusionBranchTrunkPair-style wiring)
-        # -- kept here only for shape bookkeeping (empty by default).
-        self.n_act_layers = hidden_layers  # gated layers = all but final
-        self.learnable_act = learnable_act
-        if learnable_act:
-            L = hidden_layers
-            self.act_a = nn.Parameter(torch.full((L,), 3.0))   # 10*a = omega 30
-            self.act_c = nn.Parameter(torch.zeros(L,))
-            self.act_a1 = nn.Parameter(torch.zeros(L,))        # side path off
-            self.act_F1 = nn.Parameter(torch.full((L,), 0.1))
-            self.act_c1 = nn.Parameter(torch.zeros(L,))
-
-    def _apply_layer(self, i, layer, h):
-        """Layer i forward: plain SineLayer/Linear, or the learnable
-        modulated activation on the SineLayers (final linear untouched)."""
-        if not self.learnable_act or i >= self.n_act_layers:
-            return layer(h)
-        z = layer.linear(h)
-        main = torch.sin(10.0 * self.act_a[i] * z + self.act_c[i])
-        side = F.gelu(10.0 * self.act_F1[i] * z + self.act_c1[i])
-        return main + 10.0 * self.act_a1[i] * side
 
     def forward_with_gates(self, x, gates):
         """x: (B, P, in); gates: list over layers i of (B, 1, hidden) or None."""
         h = x
         n = len(self.net)
         for i, layer in enumerate(self.net):
-            h = self._apply_layer(i, layer, h)
+            h = layer(h)
             if i < n - 1 and gates is not None and gates[i] is not None:
                 h = h * (1.0 + gates[i])
         return h
@@ -91,6 +90,17 @@ class WIENFusionDeepONet(WIENDeepONet):
                          learnable_omega=learnable_omega,
                          xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax)
 
+        # Port of Residual_Fusion_DeepONet's learnable activation onto the
+        # branch GELU stack, replicating Task2 verbatim. The trunk keeps its
+        # SIREN activation (no side path), but the flag also switches every
+        # trunk omega to learnable, so both streams get tunable nonlinearity
+        # scales. Plain nn.GELU()/fixed omegas have no parameters, so
+        # checkpoints from the non-learnable variant stay load-compatible.
+        if learnable_act:
+            for i, m in enumerate(self.branch_net):
+                if isinstance(m, nn.GELU):
+                    self.branch_net[i] = LearnableAct()
+
         # --- replace the plain LevelTrunks with FusionLevelTrunks ---
         in_dims = [2]
         for l in range(1, self.n_levels):
@@ -98,8 +108,8 @@ class WIENFusionDeepONet(WIENDeepONet):
         self.trunks = nn.ModuleList([
             FusionLevelTrunk(in_dims[l], self.out_dims[l] * basis,
                              trunk_widths[l], trunk_layers,
-                             first_omega, hidden_omega, learnable_omega,
-                             learnable_act=learnable_act)
+                             first_omega, hidden_omega,
+                             learnable_omega or learnable_act)
             for l in range(self.n_levels)
         ])
 
@@ -117,48 +127,22 @@ class WIENFusionDeepONet(WIENDeepONet):
                 nn.init.zeros_(lin.weight)
                 nn.init.zeros_(lin.bias)
 
-        # --- learnable activation (residual_fusion port), branch side:
-        #     h = GELU(10*ab*z + cb) + 10*a1b*sin(10*F1b*z + c1b), EXACTLY
-        #     the original scalars/inits (ab=0.1 -> GELU(z), a1b=0 -> side
-        #     path off at init). The exported hidden states h_i (and hence
-        #     the cumulative sums feeding the gates) are these modulated
-        #     states, as in the original where skip.append happens after
-        #     the modulation.
-        self.learnable_act = learnable_act
-        if learnable_act:
-            L = branch_layers
-            self.br_ab = nn.Parameter(torch.full((L,), 0.1))
-            self.br_cb = nn.Parameter(torch.zeros(L,))
-            self.br_a1b = nn.Parameter(torch.zeros(L,))
-            self.br_F1b = nn.Parameter(torch.full((L,), 0.1))
-            self.br_c1b = nn.Parameter(torch.zeros(L,))
-
     # --- branch with per-layer hidden export --------------------------- #
     def _branch_hidden_states(self, x_branch):
         """Run the shared branch net, collecting hidden states after each
         activation (i.e. every state feeding the next Linear). Layout of
-        branch_net: [Linear, GELU] x branch_layers + [Linear, Identity].
-        With learnable_act the GELU is replaced by the residual_fusion
-        modulated dual-path activation. Returns (final_out, [h_0..h_{L-1}])."""
+        branch_net: [Linear, Act] x branch_layers + [Linear, Identity],
+        Act = GELU or LearnableAct. Returns (final_out, [h_0..h_{L-1}])."""
+        act_types = (nn.GELU, LearnableAct)
         h = x_branch
         hiddens = []
         modules = list(self.branch_net)
-        j = 0
         for i in range(0, len(modules), 2):
             z = modules[i](h)
             act = modules[i + 1] if i + 1 < len(modules) else None
-            if isinstance(act, nn.GELU):
-                if self.learnable_act:
-                    main = act(10.0 * self.br_ab[j] * z + self.br_cb[j])
-                    side = torch.sin(
-                        10.0 * self.br_F1b[j] * z + self.br_c1b[j])
-                    h = main + 10.0 * self.br_a1b[j] * side
-                else:
-                    h = act(z)
+            h = act(z) if isinstance(act, act_types) else z
+            if isinstance(act, act_types):
                 hiddens.append(h)
-                j += 1
-            else:
-                h = z  # latent head (Identity)
         return h, hiddens
 
     def _branch_slices_and_gates(self, x_branch):
@@ -276,31 +260,43 @@ if __name__ == "__main__":
     print("cumulative-skip wiring: g_{l,i} = Linear_{l,i}(h_0+...+h_i) "
           "verified (direct h_i wiring would differ)")
 
-    # 2c. learnable_act variant: EXACTLY the v2 function at init
-    # (branch ab=0.1 -> GELU(z), a1b=0 side off; trunk a=3.0 -> sin(30z),
-    # a1=0 side off) + 100 scalar params, and the side-path coefficients
-    # receive gradients at step 0 (they multiply a live activation).
-    xb3 = torch.randn(2, 674)
-    torch.manual_seed(7)
-    m_v2 = WIENFusionDeepONet(use_c2f=False)
-    torch.manual_seed(7)
+    # 2c. learnable_act variant (Task2 replica): +36 params (4 branch GELUs
+    # x 5 scalars + 16 SineLayers x 1 log_omega), a1=0 start, forward
+    # shapes, hidden-state export, gradient flow
     m_la = WIENFusionDeepONet(use_c2f=False, learnable_act=True)
     total_la = sum(p.numel() for p in m_la.parameters())
-    assert total_la == 995327, total_la  # 995,227 + 20 branch + 80 trunk
-    with torch.no_grad():
-        o_v2 = m_v2(xb3)
-        o_la = m_la(xb3)
-    dla = max((a - c).abs().max().item() for a, c in zip(o_la, o_v2))
-    assert dla < 1e-6, dla
-    o_la = m_la(xb3)  # fresh forward WITH grad for the backward test
-    loss_la = sum(F.mse_loss(o_la[l], torch.randn_like(o_la[l]))
+    assert total_la == 995263, total_la  # 995,227 + 20 branch + 16 log_omega
+    assert sum(1 for n, _ in m_la.named_parameters()
+               if n.endswith("log_omega")) == 16
+    preds_la = m_la(torch.randn(2, 674))
+    assert [tuple(p.shape) for p in preds_la] == [
+        (2, 484, 4), (2, 484, 12), (2, 1369, 12), (2, 4489, 12)]
+    _, hiddens = m_la._branch_hidden_states(torch.randn(3, 674))
+    assert len(hiddens) == 4 and hiddens[0].shape == (3, 192)
+    loss_la = sum(F.mse_loss(preds_la[l], torch.randn_like(preds_la[l]))
                   for l in range(4)) / 4.0
     loss_la.backward()
-    assert m_la.br_a1b.grad.abs().sum() > 0          # branch side path alive
-    assert all(t.act_a1.grad.abs().sum() > 0 for t in m_la.trunks)
-    assert all(t.act_a.grad.abs().sum() > 0 for t in m_la.trunks)
-    print(f"learnable_act: 995,327 params, init == v2 (max|diff| {dla:.1e}), "
-          f"side paths + trunk frequencies get step-0 grads")
+    la_params = [n for n, _ in m_la.named_parameters()
+                 if ".base" not in n and n.startswith("branch_net.")
+                 and not n.endswith(".weight") and not n.endswith(".bias")]
+    assert len(la_params) == 20, la_params
+    dead = [n for n in la_params
+            if m_la.get_parameter(n).grad is None
+            or m_la.get_parameter(n).grad.abs().sum() == 0]
+    # F1/c1 feed the sine term whose weight a1=0 at init, so their gradient
+    # is exactly zero until a1 moves (same as the original model). The gain,
+    # bias and sine weight itself must be alive from step one.
+    assert all(n.endswith((".F1", ".c1")) for n in dead), dead[:5]
+    omegas = [(n, p) for n, p in m_la.named_parameters()
+              if n.endswith("log_omega")]
+    assert all(p.grad is not None and p.grad.abs().sum() > 0
+               for _, p in omegas)
+    with torch.no_grad():  # a1 = 0 => sine term exactly absent at init
+        z = torch.randn(64, 64) * 3.0
+        la = m_la.branch_net[1]
+        assert torch.allclose(la(z), F.gelu(z + 0.1))
+    print(f"learnable_act (Task2 replica): 995,263 params, "
+          f"sine term off at init, trunk omegas learnable")
 
     # 3. Forward / predict_field / query_field shapes
     dev = "cuda" if torch.cuda.is_available() else "cpu"

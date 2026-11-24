@@ -26,8 +26,7 @@ from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
 from model_wavelet_deeponet import WaveletDeepONet
 from model_mwavelet_deeponet import MwaveletDeepONet
-from model_wien_deeponet import (WIENDeepONet, build_or_load_coef_cache,
-                                 LEVEL_SHAPES_128_HAAR)
+from model_wien_deeponet import (WIENDeepONet, build_or_load_coef_cache)
 from model_wien_fusion_deeponet import WIENFusionDeepONet
 # Import custom Dataset
 from data_loader import AirfoilDataset
@@ -43,12 +42,27 @@ def get_args():
     parser.add_argument('--data_path', type=str, default=None,
                         help='Path to dataset (default: <repo>/data/airfoil_unified_128x128.pt)')
     parser.add_argument('--save_dir', type=str, default='./checkpoints', help='Directory to save models')
+    parser.add_argument('--use_c2f', action=argparse.BooleanOptionalAction,
+                        default=False,
+                        help='WIEN models: coarse-to-fine conditioning (hardwired detach); Task1 optimum is noc2f for both wien models')
+    parser.add_argument('--wavelet', type=str, default=None, choices=['haar', 'db2', 'db4', 'db6'],
+                        help='WIEN models: DWT wavelet (default: db4 for wien_deeponet, haar for wien_fusion_deeponet)')
+    parser.add_argument('--curriculum', action=argparse.BooleanOptionalAction,
+                        default=False,
+                        help='wien_deeponet: symmetric coarse->fine glide of the per-level loss weights')
+    parser.add_argument('--learnable_act', action=argparse.BooleanOptionalAction,
+                        default=False,
+                        help='wien_fusion_deeponet: learnable branch/trunk activations (995,327 params)')
     args = parser.parse_args()
     if args.data_path is None:
         # Resolve relative to this script, so the default works from any CWD
         # (the shared datasets live in <repo>/data, one level above this task).
         here = os.path.dirname(os.path.abspath(__file__))
         args.data_path = os.path.join(here, '..', 'data', 'airfoil_unified_128x128.pt')
+    if args.wavelet is None:
+        # Per-model optima from the 2026-11 sweep: plain wien noc2f+db4
+        # (RL2E 0.01609), fusion noc2f+haar (0.01642; db4 hurts fusion).
+        args.wavelet = 'db4' if args.model == 'wien_deeponet' else 'haar'
     return args
 
 def main():
@@ -102,6 +116,16 @@ def main():
     train_loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True)
     test_loader = DataLoader(test_data, batch_size=args.batch_size, shuffle=False)
 
+    # WIEN models train in wavelet-coefficient space: build/load the cache
+    # FIRST -- it records the actual per-level grid shapes for this (wavelet, J).
+    wien_targets = None
+    wien_cache = None
+    if args.model.startswith('wien_'):
+        wien_cache = build_or_load_coef_cache(
+            args.data_path, os.path.join('output', 'wien_deeponet',
+                                         f'coef_cache_{args.wavelet}.pt'),
+            wavelet=args.wavelet, device=device)
+
     # 3. Initialize model
     if args.model == 'fno':
         model = FNO2d(modes1=12, modes2=12, width=28, in_channels=3, out_channels=4)
@@ -153,33 +177,29 @@ def main():
                                  trunk_hidden=198, branch_depth=4, trunk_depth=4,
                                  basis_size=128, s0=2.0, w0s=[0.0, 5.0, 10.0, 15.0])
     elif args.model == 'wien_deeponet':
-        # full c2f cascade (detach hardwired) + fixed SIREN omegas, haar DWT
+        # full c2f cascade (detach hardwired) + fixed SIREN omegas
         model = WIENDeepONet(branch_dim=674, basis=32, trunk_widths=(35, 59, 151, 352),
-                             trunk_layers=4, use_c2f=True, learnable_omega=False,
-                             curriculum=False, wavelet='haar',
-                             grid_shapes=LEVEL_SHAPES_128_HAAR)
+                             trunk_layers=4, use_c2f=args.use_c2f, learnable_omega=False,
+                             curriculum=args.curriculum, wavelet=args.wavelet,
+                             grid_shapes=tuple(wien_cache['shapes']))
     elif args.model == 'wien_fusion_deeponet':
-        # Layerwise residual branch->trunk fusion (zero-init gates), haar
-        # DWT; 995,227 params (noc2f config)
+        # Layerwise residual branch->trunk fusion (zero-init gates);
+        # 995,227 params (noc2f), 999,495 with c2f, 995,263 + --learnable_act
         model = WIENFusionDeepONet(branch_dim=674, basis=32, trunk_widths=(24, 41, 103, 239),
-                                    trunk_layers=4, use_c2f=True, learnable_omega=False,
-                                    wavelet='haar', grid_shapes=LEVEL_SHAPES_128_HAAR)
+                                    trunk_layers=4, use_c2f=args.use_c2f, learnable_omega=False,
+                                    learnable_act=args.learnable_act,
+                                    wavelet=args.wavelet,
+                                    grid_shapes=tuple(wien_cache['shapes']))
 
     model = model.to(device)
     print(f"Model Parameters: {sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters()) / 1e6:.2f} M")
 
-    # WIEN-DeepONet trains in wavelet-coefficient space: precompute the
-    # harmonic-fill + DWT coefficient targets (train-set normalized) once.
-    # All wien models use the haar protocol (shared cache).
-    wien_targets = None
+    # WIEN-DeepONet trains in wavelet-coefficient space: the cache was built
+    # before model construction (grid shapes); load its normalization stats.
     serial_stages = None
-    if args.model.startswith('wien_'):
-        cache = build_or_load_coef_cache(
-            args.data_path, os.path.join('output', 'wien_deeponet',
-                                         'coef_cache_haar.pt'),
-            wavelet='haar', device=device)
-        model.load_coeff_stats(cache)
-        wien_targets = cache['targets']  # list of (N, P_l, o_l) normalized
+    if wien_cache is not None:
+        model.load_coeff_stats(wien_cache)
+        wien_targets = wien_cache['targets']  # list of (N, P_l, o_l) normalized
     if args.model.startswith('wien_serial'):
         # Staged coarse -> fine training: stage l trains only (branch_l,
         # trunk_l); the epoch budget is split evenly across the 4 stages.

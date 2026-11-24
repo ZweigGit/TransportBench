@@ -130,7 +130,9 @@ def main():
         grid_shapes = tuple(
             (int(round(probe[f'grid_{l}'].shape[0] ** 0.5)),) * 2
             for l in range(4))
-        wavelet = 'haar' if grid_shapes[0][0] == 16 else 'db4'
+        # low-freq grid side identifies the wavelet (J=3 on 128x128)
+        WAVELET_BY_SIDE = {16: 'haar', 18: 'db2', 22: 'db4', 25: 'db6'}
+        wavelet = WAVELET_BY_SIDE[grid_shapes[0][0]]
         print(f"Inferred use_c2f={use_c2f}, learnable_omega={has_lw}, "
               f"wavelet={wavelet} from {ckpt_path}")
         model = WIENDeepONet(branch_dim=674, basis=32, trunk_widths=(35, 59, 151, 352),
@@ -142,16 +144,19 @@ def main():
         trunk_widths = tuple(probe[f'trunks.{i}.net.0.linear.weight'].shape[0]
                              for i in range(4))
         use_c2f = probe['trunks.1.net.0.linear.weight'].shape[1] != 2
+        learn_act = 'branch_net.1.a' in probe  # LearnableAct scalars (Task2 replica)
         grid_shapes = tuple(
             (int(round(probe[f'grid_{l}'].shape[0] ** 0.5)),) * 2
             for l in range(4))
-        wavelet = 'haar' if grid_shapes[0][0] == 16 else 'db4'
+        WAVELET_BY_SIDE = {16: 'haar', 18: 'db2', 22: 'db4', 25: 'db6'}
+        wavelet = WAVELET_BY_SIDE[grid_shapes[0][0]]
         print(f"Inferred trunk_widths={trunk_widths}, use_c2f={use_c2f}, "
-              f"wavelet={wavelet} from {ckpt_path}")
+              f"wavelet={wavelet}, learnable_act={learn_act} from {ckpt_path}")
         model = WIENFusionDeepONet(branch_dim=674, basis=32,
                                     trunk_widths=trunk_widths,
                                     trunk_layers=4, use_c2f=use_c2f,
                                     learnable_omega=False,
+                                    learnable_act=learn_act,
                                     wavelet=wavelet, grid_shapes=grid_shapes)
         del probe
 
