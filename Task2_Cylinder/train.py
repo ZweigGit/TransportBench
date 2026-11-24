@@ -23,7 +23,7 @@ from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
 from model_residual_fusion_deeponet_phi import Residual_Fusion_DeepONet_Phi
 from model_wavelet_deeponet import WaveletDeepONet
 from model_wien_deeponet import (WIENDeepONet, build_or_load_coef_cache,
-                                 LEVEL_SHAPES_192_DB4)
+                                 EXPECTED_SHAPES)
 from model_wien_fusion_deeponet import WIENFusionDeepONet
 from data_loader import CylinderDataset
 
@@ -37,13 +37,26 @@ def get_args():
     parser.add_argument('--lr', type=float, default=1e-3, help='Learning rate')
     parser.add_argument('--data_path', type=str, default=None,
                         help='Path to dataset (default: <repo>/data/cylinder_full_2400.pt)')
-    parser.add_argument('--save_dir', type=str, default='./checkpoints', help='Directory to save models')
+    parser.add_argument('--save_dir', type=str, default=None,
+                        help='Directory to save models (default: output/<model>)')
+    parser.add_argument('--use_c2f', action=argparse.BooleanOptionalAction,
+                        default=False,
+                        help='WIEN models: coarse-to-fine conditioning (hardwired detach)')
+    parser.add_argument('--wavelet', type=str, default=None, choices=['haar', 'db2', 'db4', 'db6'],
+                        help='WIEN models: DWT wavelet (default: haar for wien_deeponet, db4 for wien_fusion)')
+    parser.add_argument('--learnable_act', action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help='wien_fusion: learnable branch activation + learnable trunk omegas')
     args = parser.parse_args()
     if args.data_path is None:
         # Resolve relative to this script, so the default works from any CWD
         # (the shared datasets live in <repo>/data, one level above this task).
         here = os.path.dirname(os.path.abspath(__file__))
         args.data_path = os.path.join(here, '..', 'data', 'cylinder_full_225.pt')
+    if args.wavelet is None:
+        # Per-model optima from the 225-protocol sweep (see output/* evals):
+        # plain wien prefers haar (0.03264 vs db4 0.03592), fusion prefers db4.
+        args.wavelet = 'haar' if args.model == 'wien_deeponet' else 'db4'
     return args
 
 def main():
@@ -63,7 +76,7 @@ def main():
     print(f"Starting Task II Training | Model: {args.model.upper()} | Device: {device}")
 
     # Save to output/<model>/, aligned with Task1 structure
-    args.save_dir = os.path.join('output', args.model)
+    args.save_dir = args.save_dir or os.path.join('output', args.model)
     os.makedirs(args.save_dir, exist_ok=True)
     save_path = os.path.join(args.save_dir, f"best_model.pth")
 
@@ -127,13 +140,15 @@ def main():
                                 basis_size=128, w0=3.0, s0=3.0)
     elif args.model == 'wien_deeponet':
         # Task1 WIEN port, Task2 domain baked into the defaults. Wavelet
-        # switch: wavelet='db4' + grid_shapes=LEVEL_SHAPES_192_DB4 (band
-        # grids (22,30)x2/(37,53)/(67,99)); param count is wavelet-independent.
-        model = WIENDeepONet(use_c2f=False, wavelet='db4', grid_shapes=LEVEL_SHAPES_192_DB4)
+        # switch: EXPECTED_SHAPES[w] (param count is wavelet-independent).
+        model = WIENDeepONet(use_c2f=args.use_c2f, wavelet=args.wavelet,
+                             grid_shapes=EXPECTED_SHAPES[args.wavelet])
     elif args.model == 'wien_fusion_deeponet':
-        # Layerwise residual branch->trunk fusion (zero-init gates), haar
-        # + noc2f = Task1 family best recipe; 998,843 params
-        model = WIENFusionDeepONet(use_c2f=False, wavelet='db4', grid_shapes=LEVEL_SHAPES_192_DB4)
+        # Layerwise residual branch->trunk fusion (zero-init gates);
+        # 998,879 params with the default --learnable_act
+        model = WIENFusionDeepONet(use_c2f=args.use_c2f, wavelet=args.wavelet,
+                                   grid_shapes=EXPECTED_SHAPES[args.wavelet],
+                                   learnable_act=args.learnable_act)
 
     model = model.to(device)
     print(f"Model Parameters: {sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters()) / 1e6:.2f} M")

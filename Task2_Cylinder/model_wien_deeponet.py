@@ -38,7 +38,11 @@ LEVEL_SHAPES_192_HAAR = ((16, 24), (16, 24), (32, 48), (64, 96))
 # db4/J=3/symmetric on 128x192 (boundary growth, measured with one DWT):
 # IDWT reconstructs exactly 128x192 -- no crop needed (both dims even).
 LEVEL_SHAPES_192_DB4 = ((22, 30), (22, 30), (37, 53), (67, 99))
-EXPECTED_SHAPES = {"haar": LEVEL_SHAPES_192_HAAR, "db4": LEVEL_SHAPES_192_DB4}
+# db2/db6/J=3/symmetric on 128x192 (boundary growth, measured with one DWT).
+LEVEL_SHAPES_192_DB2 = ((18, 26), (18, 26), (34, 50), (65, 97))
+LEVEL_SHAPES_192_DB6 = ((25, 33), (25, 33), (40, 56), (69, 101))
+EXPECTED_SHAPES = {"haar": LEVEL_SHAPES_192_HAAR, "db2": LEVEL_SHAPES_192_DB2,
+                   "db4": LEVEL_SHAPES_192_DB4, "db6": LEVEL_SHAPES_192_DB6}
 # Coefficients per query point per level: low = C, high = 3 subbands x C.
 OUT_DIMS = (4, 12, 12, 12)
 

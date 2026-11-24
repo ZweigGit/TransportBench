@@ -114,21 +114,30 @@ def main():
         # fusion-vs-plain (gate keys) and the trunk widths from the
         # checkpoint. Class defaults only if no checkpoint exists yet.
         ckpt_guess = args.checkpoint or os.path.join('output', args.model, 'best_model.pth')
+        # grid_0 point count identifies the wavelet (J=3 on 128x192)
+        WAV_BY_G0 = {sh[0][0] * sh[0][1]: w for w, sh in EXPECTED_SHAPES.items()}
         wav, shapes, use_c2f = 'haar', EXPECTED_SHAPES['haar'], True
         widths, is_fusion = None, False
         if os.path.exists(ckpt_guess):
             sd = torch.load(ckpt_guess, map_location='cpu', weights_only=True)
             use_c2f = sd['trunks.1.net.0.linear.weight'].shape[1] > 2
             g0 = sd.get('grid_0')
-            if g0 is not None and g0.shape[0] == 660:
-                wav, shapes = 'db4', EXPECTED_SHAPES['db4']
+            if g0 is not None:
+                wav = WAV_BY_G0[g0.shape[0]]
+                shapes = EXPECTED_SHAPES[wav]
             is_fusion = 'fusion_gates.0.0.weight' in sd
+            # LearnableAct has scalars where plain GELU has no params at all;
+            # learnable_act also makes every trunk omega learnable
+            learn_act = 'branch_net.1.a' in sd
+            learn_omega = 'trunks.0.net.0.log_omega' in sd
             if is_fusion:
                 widths = tuple(sd[f'trunks.{l}.net.0.linear.weight'].shape[0]
                                for l in range(4))
         if is_fusion:
             model = WIENFusionDeepONet(use_c2f=use_c2f, wavelet=wav,
-                                       grid_shapes=shapes, trunk_widths=widths)
+                                       grid_shapes=shapes, trunk_widths=widths,
+                                       learnable_act=learn_act,
+                                       learnable_omega=learn_omega)
         else:
             model = WIENDeepONet(use_c2f=use_c2f, wavelet=wav, grid_shapes=shapes)
 
