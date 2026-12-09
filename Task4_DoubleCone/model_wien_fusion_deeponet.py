@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from wavelet_haar import dwt2_stack, idwt2_stack
+from wavelet_haar import dwt2_stack, idwt2_stack, harmonic_fill, harmonic_fill_operator
 
 # Data contract: field shape (17, 384), 4 channels (rho, u, v, p).
 FIELD_SHAPE = (17, 384)
@@ -416,19 +416,80 @@ class WIENFusionDeepONet(WIENDeepONet):
         return preds_own
 
 
-if __name__ == "__main__":
-    torch.manual_seed(0)
-    m = WIENFusionDeepONet(learnable_act=False)
-    trunk_p = [sum(p.numel() for p in t.parameters()) for t in m.trunks]
-    branch_p = sum(p.numel() for p in m.branch_net.parameters())
-    gate_p = sum(p.numel() for p in m.fusion_gates.parameters())
-    total = sum(trunk_p) + branch_p + gate_p
-    print("trunk params (coarse->fine):", trunk_p)
-    print(f"branch: {branch_p:,}, gates: {gate_p:,}, total: {total:,}")
-    assert total == 1_003_564, total
-    assert sum(p.numel() for p in WIENFusionDeepONet().parameters()) == 1_003_596
-    preds = m(torch.randn(2, 4))
-    assert [tuple(p.shape) for p in preds] == [
-        (2, 480, 4), (2, 480, 12), (2, 1728, 12)]
-    assert m.predict_field(torch.randn(2, 4)).shape == (2, 4, 17, 384)
-    print("SMOKE OK")
+class WienFusionGrid(nn.Module):
+    """Grid-native shell around WIENFusionDeepONet for the Task4 data
+    contract.
+
+    Expects x ALREADY min-max encoded, whole 6 channels: the branch input is
+    ch 2: of the ENCODED grid (encode first, slice after — 6-channel stats
+    mis-broadcast if sliced first). forward returns the IDWT field; with y
+    (encoded targets) it also fills self.coef_loss, the Task1-style per-level
+    coefficient loss used as the whole training loss. Coefficient targets
+    are computed on the fly: harmonic fill -> DWT -> train-stat
+    normalization. vac / fill_M are non-persistent so eval rebuilds
+    strict-load cleanly without them.
+    """
+
+    uses_target = True
+    coef_loss_only = True
+
+    def __init__(self, inner, vac=None):
+        super().__init__()
+        self.m = inner
+        self.coef_loss = None
+        if vac is not None:
+            self.register_buffer("vac", vac.clone(), persistent=False)
+            self.register_buffer("fill_M", harmonic_fill_operator(vac),
+                                 persistent=False)
+
+    def _flatten_band(self, band):
+        """(B,C,H,W)->(B,P,4) or (B,C,3,H,W)->(B,P,12), Task1 layout."""
+        if band.dim() == 4:
+            return band.permute(0, 2, 3, 1).reshape(band.shape[0], -1, 4)
+        return band.permute(0, 3, 4, 2, 1).reshape(band.shape[0], -1, 12)
+
+    def _bands(self, y):
+        """Fill -> DWT -> coarsest-first flattened bands [(B,P,o)] x L."""
+        filled = harmonic_fill(y, self.fill_M, self.vac)
+        A, Ds, _ = dwt2_stack(filled, self.m.J, self.m.wavelet)
+        return [self._flatten_band(A)] + \
+            [self._flatten_band(torch.stack(d, dim=2)) for d in Ds]
+
+    def _norm(self, flat, l):
+        o = self.m.out_dims[l]
+        mean = self.m.coef_mean[l, :o].view(1, 1, o)
+        maxx = self.m.coef_maxx[l, :o].view(1, 1, o)
+        return (flat - mean) / maxx
+
+    def fit_coeff_stats(self, y_train_enc):
+        """Fill + DWT the encoded train fields once; load per-(level, dim)
+        mean / max-abs stats into the inner model's buffers."""
+        with torch.no_grad():
+            means, maxxs = [], []
+            for l, flat in enumerate(self._bands(y_train_enc)):
+                mean = flat.mean(dim=(0, 1))
+                maxx = (flat - mean).abs().amax(dim=(0, 1)).clamp_min(1e-8)
+                means.append(mean)
+                maxxs.append(maxx)
+        self.m.load_coeff_stats({"mean": means, "maxx": maxxs})
+        return self
+
+    def coef_targets(self, y):
+        """Normalized per-level coefficient targets of encoded y."""
+        return [self._norm(flat, l)
+                for l, flat in enumerate(self._bands(y))]
+
+    def forward(self, x, y=None):
+        """x: (B, 2+P, 17, 384) encoded; y: (B, C, 17, 384) encoded or None.
+
+        Returns the reconstructed field (B, C, 17, 384); with y, also sets
+        self.coef_loss (the whole training loss)."""
+        assert y is None or getattr(self, "vac", None) is not None, \
+            "coefficient targets need the vacuum mask (construct with vac)"
+        preds = self.m(x[:, 2:, 0, 0])
+        field = self.m.predict_bands(preds)
+        self.coef_loss = None
+        if y is not None:
+            self.coef_loss = self.m.level_loss(preds, self.coef_targets(y))
+        return field
+
