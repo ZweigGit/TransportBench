@@ -1,14 +1,4 @@
-"""WIEN-Fusion-DeepONet for Task4 (double cone flow), ported from
-Task2_Cylinder/model_wien_fusion_deeponet.py.
-
-Per-level SIREN trunks predict train-stat-normalized DWT coefficients of the
-(17, 384) field; one shared branch latent modulates every trunk layer through
-zero-init fusion gates. Two Task4 adaptations vs the Task2 source:
-- Haar pyramid on the body-fitted grid via wavelet_haar (ragged exact-PR
-  transform, odd sides replicate-padded); trunk query grids are normalized
-  index mgrids of the band shapes — the physical y axis is curvilinear
-  (y(i,j) = a(j) + i*s(j)), so no affine phys<->norm map exists.
-- Branch input is the 4 flow parameters.
+"""WIEN-Fusion-DeepONet for Task4 (double cone flow)
 """
 
 import math
