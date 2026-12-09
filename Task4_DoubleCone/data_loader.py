@@ -74,7 +74,7 @@ def fluid_stats(y_train, fluid_mask):
 
 
 # Channels stored (and normalized) in log10 space, with the vacuum floor
-# used before the transform. eval.py / viz_spectrum.py must apply the same
+# used before the transform. eval.py must apply the same
 # encoding and invert with 10** on exactly these channels.
 LOG10_CHANNELS = (0, 3)
 

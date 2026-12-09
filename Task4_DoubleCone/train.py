@@ -21,11 +21,6 @@ from model_c_hyperdeeponet import c_HyperDeepONet
 from model_c_hyper_mscale_deeponet import c_HyperMscaleDeepONet
 from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
-from model_mr_deeponet import MR_DeepONet
-from model_mwavelet_deeponet import MwaveletDeepONet
-from model_wavelet_deeponet import WaveletDeepONet
-from model_residual_fusion_wavelet_deeponet import Residual_Fusion_Wavelet_DeepONet
-from model_fusion_wavelet_deeponet import Fusion_Wavelet_DeepONet
 from model_wien_fusion_deeponet import WIENFusionDeepONet, WienFusionGrid
 
 class GridAdapter(nn.Module):
@@ -51,7 +46,7 @@ class GridAdapter(nn.Module):
 
 def get_args():
     parser = argparse.ArgumentParser(description="Universal Golden Protocol Training Script")
-    parser.add_argument('--model', type=str, required=True, choices=['ae', 'deeponet', 'fno', 'pt', 'unet', 'vit', 'hyperdeeponet', 'mscale_deeponet', 'hyper_mscale_deeponet', 'c_hyperdeeponet', 'c_hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'mr_deeponet', 'wavelet_deeponet', 'mwavelet_deeponet', 'residual_fusion_wavelet_deeponet', 'fusion_wavelet_deeponet', 'wien_fusion_deeponet'])
+    parser.add_argument('--model', type=str, required=True, choices=['ae', 'deeponet', 'fno', 'pt', 'unet', 'vit', 'hyperdeeponet', 'mscale_deeponet', 'hyper_mscale_deeponet', 'c_hyperdeeponet', 'c_hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'wien_fusion_deeponet'])
     parser.add_argument('--data_path', type=str, default='../data/double_cone_dataset.pt')
     parser.add_argument('--batch_size', type=int, default=9)
     parser.add_argument('--epochs', type=int, default=2500)
@@ -101,35 +96,6 @@ def build_model(model_name, use_fourier, ctx=None):
     # Same budget as fusion_deeponet; branch-to-trunk gate uses 1+skip (residual)
     elif model_name == 'residual_fusion_deeponet': return Residual_Fusion_DeepONet(branch_dim=npar, trunk_dim=2, hidden_dim=278, num_outputs=4,
                                                                                    depth=5, activation='GELU')
-    # db4 multi-resolution dictionary trunk: 475 frozen atoms, zero trainable
-    # trunk params (feature dim = atom count); full-rank branch head
-    elif model_name == 'mr_deeponet': return MR_DeepONet(branch_dim=npar, trunk_dim=2, hidden_dim=350, num_outputs=4,
-                                                         depth=4, levels=4, activation='GELU',
-                                                         wavelet='db4', stride=2)
-    # Gabor-wavelet trunk: complex FNN (one complex param = 2 real dof,
-    # ~0.99M real dof), real part of trunk features into the dot product
-    elif model_name == 'wavelet_deeponet': return WaveletDeepONet(branch_dim=npar, trunk_dim=2, branch_hidden=256,
-                                                                  trunk_hidden=256, branch_depth=5, trunk_depth=5,
-                                                                  basis_size=128, s0=3.0, w0=3.0)
-    # Multi-branch Gabor trunk (Julia MwaveletNN): scales live in the
-    # per-branch (w0, s0) = (1,1),(2,2),(3,3),(4,4) activation, ~1.0M real dof
-    elif model_name == 'mwavelet_deeponet': return MwaveletDeepONet(branch_dim=npar, trunk_dim=2, branch_hidden=256,
-                                                                    trunk_hidden=230, branch_depth=4, trunk_depth=4,
-                                                                    basis_size=128, s0=1.0, w0s=[0.0, 5.0, 10.0, 15.0])
-    # Residual-fusion branch + complex Gabor trunk, both width 259 (elementwise
-    # gate forces equal widths; complex = 2 dof) — ~1.01M real dof budget
-    elif model_name == 'residual_fusion_wavelet_deeponet': return Residual_Fusion_Wavelet_DeepONet(branch_dim=npar, trunk_dim=2,
-                                                                                                    hidden_dim=259, trunk_hidden=259,
-                                                                                                    num_outputs=4, depth=5,
-                                                                                                    basis_size=128, w0=3.0, s0=3.0)
-    # Fusion branch (ab/cb modulation, multiplicative skip gate, no sine
-    # term) + complex Gabor trunk, both width 259 (elementwise gate forces
-    # equal widths) — ~1.01M real dof budget, same dims as
-    # residual_fusion_wavelet_deeponet
-    elif model_name == 'fusion_wavelet_deeponet': return Fusion_Wavelet_DeepONet(branch_dim=npar, trunk_dim=2,
-                                                                                 hidden_dim=259, trunk_hidden=259,
-                                                                                 num_outputs=4, depth=5,
-                                                                                 basis_size=128, w0=3.0, s0=3.0)
     # WIEN-Fusion: per-level SIREN trunks over a DWT pyramid of the (17,384)
     # grid, layerwise branch->trunk fusion gates, coefficient-domain loss.
     # Grid-native interface (no GridAdapter); trunk widths per J, ~1M budget
@@ -158,7 +124,7 @@ def main():
     use_fourier = not args.no_fourier
     # Coordinate-based DeepONet variants, wrapped behind the grid image interface
     # so they train with the same curriculum-weighted MSE as grid models
-    coord_models = {'hyperdeeponet', 'mscale_deeponet', 'hyper_mscale_deeponet', 'c_hyperdeeponet', 'c_hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'mr_deeponet', 'wavelet_deeponet', 'mwavelet_deeponet', 'residual_fusion_wavelet_deeponet', 'fusion_wavelet_deeponet'}
+    coord_models = {'hyperdeeponet', 'mscale_deeponet', 'hyper_mscale_deeponet', 'c_hyperdeeponet', 'c_hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet'}
     # Grid-native models already speak the [B, C, H, W] interface (no adapter)
     grid_native = {'wien_fusion_deeponet'}
     # Coord variants have no Fourier option: no _fourier suffix in run names
@@ -203,7 +169,6 @@ def main():
         # encode the whole batch before fitting
         model.fit_coeff_stats(y_norm.encode(torch.cat([y for _, y in train_loader])))
 
-    # Complex params count as 2 real dof (wavelet_deeponet trunk)
     log(f"Model Parameters: {sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters()) / 1e6:.2f} M")
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 
