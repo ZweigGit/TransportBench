@@ -1,6 +1,15 @@
 """
 WIEN-Fusion-DeepONet for Task1: the fresh WIEN-DeepONet with layerwise
 branch-to-trunk fusion in the spirit of Residual_Fusion_DeepONet.
+
+Default trunk widths are FLAT (142, 110, 110, 110): per-level trunk params
+equalized at ~79.6k, level 0 one notch wider to offset its smaller head
+(out 4 vs 12 coefficients). 2026-12-07 ablation: flat ladder = field RL2E
+0.01582 (Task1 best on the current data/protocol) vs the old ~4x
+coarse->fine ladder (24, 41, 103, 239) = 0.01622 with learnable_act --
+the ladder starves the coarse levels where most of the error lives.
+learnable_act defaults to True (2026-12-09, matching Task2; it is a
+model-level constructor arg -- the train.py CLI flag was removed).
 """
 
 import torch
@@ -72,11 +81,11 @@ class WIENFusionDeepONet(WIENDeepONet):
     """
 
     def __init__(self, branch_dim=674, basis=32,
-                 trunk_widths=(24, 41, 103, 239), trunk_layers=4,
+                 trunk_widths=(142, 110, 110, 110), trunk_layers=4,
                  wavelet="db4", J=3, mode="symmetric",
                  grid_shapes=LEVEL_SHAPES_128, first_omega=30.0,
                  hidden_omega=30.0, branch_hidden=192, branch_layers=4,
-                 use_c2f=True, learnable_omega=False, learnable_act=False,
+                 use_c2f=True, learnable_omega=False, learnable_act=True,
                  xmin=-2.0, xmax=4.0, ymin=-3.0, ymax=3.0):
         # Build the plain parent (branch, buffers, grids, c2f wiring), then
         # replace the trunks with fusion trunks and add the gate projections.
@@ -212,20 +221,21 @@ class WIENFusionDeepONet(WIENDeepONet):
 if __name__ == "__main__":
     torch.manual_seed(0)
 
-    # 1. Parameter budget and breakdown
-    model = WIENFusionDeepONet(use_c2f=False)
+    # 1. Parameter budget and breakdown (lact off = the bare base;
+    #    the class default is learnable_act=True, +36 params)
+    model = WIENFusionDeepONet(use_c2f=False, learnable_act=False)
     trunk_p = [sum(p.numel() for p in t.parameters()) for t in model.trunks]
     branch_p = sum(p.numel() for p in model.branch_net.parameters())
     gate_p = sum(p.numel() for p in model.fusion_gates.parameters())
     total = sum(trunk_p) + branch_p + gate_p
     print("trunk params (coarse->fine):", trunk_p)
     print(f"branch: {branch_p:,}, gates: {gate_p:,}, total: {total:,}")
-    assert total == 995227, total
+    assert total == 999980, total
 
     # 2. Zero-init gates => start as the plain WIEN model (identity path)
     xb = torch.randn(2, 674)
     m_plain = WIENDeepONet(branch_dim=674, basis=32,
-                           trunk_widths=(24, 41, 103, 239), trunk_layers=4,
+                           trunk_widths=(142, 110, 110, 110), trunk_layers=4,
                            use_c2f=False, learnable_omega=False)
     # copy trunk + branch weights into the fusion model
     model.trunks.load_state_dict(m_plain.trunks.state_dict())
@@ -265,7 +275,7 @@ if __name__ == "__main__":
     # shapes, hidden-state export, gradient flow
     m_la = WIENFusionDeepONet(use_c2f=False, learnable_act=True)
     total_la = sum(p.numel() for p in m_la.parameters())
-    assert total_la == 995263, total_la  # 995,227 + 20 branch + 16 log_omega
+    assert total_la == 1000016, total_la  # 999,980 + 20 branch + 16 log_omega
     assert sum(1 for n, _ in m_la.named_parameters()
                if n.endswith("log_omega")) == 16
     preds_la = m_la(torch.randn(2, 674))
@@ -295,7 +305,7 @@ if __name__ == "__main__":
         z = torch.randn(64, 64) * 3.0
         la = m_la.branch_net[1]
         assert torch.allclose(la(z), F.gelu(z + 0.1))
-    print(f"learnable_act (Task2 replica): 995,263 params, "
+    print(f"learnable_act (Task2 replica): 1,000,016 params, "
           f"sine term off at init, trunk omegas learnable")
 
     # 3. Forward / predict_field / query_field shapes
@@ -323,13 +333,13 @@ if __name__ == "__main__":
     print(f"backward ok (loss={loss.item():.3f}); no dead gate grads "
           f"({sum(1 for _ in m.fusion_gates.parameters())} gate tensors)")
 
-    # 5. c2f variant constructs and stays ~1M
-    m_c2f = WIENFusionDeepONet(use_c2f=True)
+    # 5. c2f variant constructs and stays ~1M (lact off for the bare count)
+    m_c2f = WIENFusionDeepONet(use_c2f=True, learnable_act=False)
     total_c2f = sum(p.numel() for p in m_c2f.parameters())
     print(f"c2f total: {total_c2f:,}")
-    assert total_c2f == 999495, total_c2f
+    assert total_c2f == 1003060, total_c2f
     ps = m_c2f(torch.randn(2, 674))
     assert [tuple(p.shape) for p in ps] == [
         (2, 484, 4), (2, 484, 12), (2, 1369, 12), (2, 4489, 12)]
-    print("c2f (hardwired detach) ok (999,495 params)")
+    print("c2f (hardwired detach) ok (1,003,060 params)")
     print("ALL SELF-CHECKS PASSED")

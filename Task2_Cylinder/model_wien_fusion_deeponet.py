@@ -1,13 +1,32 @@
 """
 WIEN-Fusion-DeepONet for Task2: the fresh WIEN-DeepONet with layerwise
 branch-to-trunk fusion in the spirit of Residual_Fusion_DeepONet.
+
+Defaults (since 2026-12-08) are the flat3 configuration -- the transplant
+of the wien_flat3 ablation: wavelet depth J=2 (bands LL2+J2+J1), flat
+trunk ladder (194/160/160; level 0 one notch wider to offset its smaller
+head: 4 vs 12 output coefficients), learnable_act on, noc2f. Wavelet:
+haar since 2026-12-10 -- the flat3 multi-seed sweep found db4's nominal
+edge (0.01313+/-0.00067 vs haar 0.01343+/-0.00054, Welch t=+0.70) inside
+seed noise, and haar matches the Task1 fusion default.
+
+Why: the J=3 oracle split (LL3 70% / J3 18% / J2 13% / J1 5% of the
+field-error energy) plus the flat4/flat3 ablations showed (a) the old
+geometric ladder (27/45/119/274) starved the coarse trunks, which carry
+~88% of the learnable signal, and (b) the two finest J=3 bands are
+unlearnable on Task2. 225-protocol RL2E: flat3 0.01313 +/- 0.00067
+(seeds 42/1/2/3) vs flat4 0.01547 vs the old J=3 ladder default 0.01586
+(seed 42). The wien_flat4_deeponet train.py entry stays registered as the
+ablation record for "restore the J2/J1 bands" (db4-based). The standalone
+flat3/ll3j3/refine model files of this lineage were removed 2026-12-09;
+their checkpoints remain under output/.
 """
 
 import torch
 import torch.nn as nn
 
 from model_wien_deeponet import (
-    LEVEL_SHAPES_192_HAAR, SineLayer, WIENDeepONet,
+    EXPECTED_SHAPES, EXPECTED_SHAPES_J2, SineLayer, WIENDeepONet,
 )
 
 
@@ -69,15 +88,24 @@ class WIENFusionDeepONet(WIENDeepONet):
 
     Trunk widths are smaller than the plain model's: the gate projections
     (~branch_hidden x width per gated layer) must fit the same ~1M budget.
+    Defaults are the flat3 config (see module docstring); J=3 callers pass
+    trunk_widths/grid_shapes explicitly (see wien_flat4_deeponet in
+    train.py).
     """
 
     def __init__(self, branch_dim=2, basis=32,
-                 trunk_widths=(27, 45, 119, 274), trunk_layers=4,
-                 wavelet="haar", J=3, mode="symmetric",
-                 grid_shapes=LEVEL_SHAPES_192_HAAR, first_omega=30.0,
+                 trunk_widths=(194, 160, 160), trunk_layers=4,
+                 wavelet="haar", J=2, mode="symmetric",
+                 grid_shapes=None, first_omega=30.0,
                  hidden_omega=30.0, branch_hidden=192, branch_layers=4,
-                 use_c2f=False, learnable_omega=False, learnable_act=False,
+                 use_c2f=False, learnable_omega=False, learnable_act=True,
                  xmin=-3.0, xmax=5.5, ymin=-3.0, ymax=3.0):
+        # Grid shapes follow (wavelet, J); resolve from the Task2 tables
+        # unless the caller passes them explicitly.
+        assert J in (2, 3), J
+        if grid_shapes is None:
+            table = EXPECTED_SHAPES if J == 3 else EXPECTED_SHAPES_J2
+            grid_shapes = table[wavelet]
         # Build the plain parent (branch, buffers, grids, c2f wiring), then
         # replace the trunks with fusion trunks and add the gate projections.
         super().__init__(branch_dim=branch_dim, basis=basis,
@@ -211,21 +239,25 @@ if __name__ == "__main__":
 
     torch.manual_seed(0)
 
-    # 1. Parameter budget and breakdown
-    model = WIENFusionDeepONet(use_c2f=False)
+    # 1. Parameter budget and breakdown (flat3 defaults, lact off to test
+    #    the bare base: lact adds 20 branch scalars + 12 trunk log_omegas)
+    model = WIENFusionDeepONet(use_c2f=False, learnable_act=False)
     trunk_p = [sum(p.numel() for p in t.parameters()) for t in model.trunks]
     branch_p = sum(p.numel() for p in model.branch_net.parameters())
     gate_p = sum(p.numel() for p in model.fusion_gates.parameters())
     total = sum(trunk_p) + branch_p + gate_p
     print("trunk params (coarse->fine):", trunk_p)
     print(f"branch: {branch_p:,}, gates: {gate_p:,}, total: {total:,}")
-    assert total == 998843, total
+    assert total == 1003180, total
+    assert len(trunk_p) == 3 and max(trunk_p) / min(trunk_p) < 1.01, trunk_p
 
     # 2. Zero-init gates => start as the plain WIEN model (identity path)
     xb = torch.randn(2, 2)
     m_plain = WIENDeepONet(branch_dim=2, basis=32,
-                           trunk_widths=(27, 45, 119, 274), trunk_layers=4,
-                           use_c2f=False, learnable_omega=False)
+                           trunk_widths=(194, 160, 160), trunk_layers=4,
+                           use_c2f=False, learnable_omega=False,
+                           wavelet="haar", J=2,
+                           grid_shapes=EXPECTED_SHAPES_J2["haar"])
     model.trunks.load_state_dict(m_plain.trunks.state_dict())
     model.branch_net.load_state_dict(m_plain.branch_net.state_dict())
     with torch.no_grad():
@@ -255,13 +287,13 @@ if __name__ == "__main__":
         assert not torch.allclose(gates[0][i], alone, atol=1e-3), i
     print("cumulative-skip wiring verified (direct h_i wiring would differ)")
 
-    # 3. Forward / predict_field shapes (haar, noc2f)
+    # 3. Forward / predict_field shapes (haar, J=2, noc2f)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     m = model.to(dev)
     xb = torch.randn(2, 2, device=dev)
     preds = m(xb)
     assert [tuple(p.shape) for p in preds] == [
-        (2, 384, 4), (2, 384, 12), (2, 1536, 12), (2, 6144, 12)]
+        (2, 1536, 4), (2, 1536, 12), (2, 6144, 12)]
     field = m.predict_field(xb)
     assert field.shape == (2, 4, 128, 192)
     xy = torch.tensor([[-2.0, 2.0], [5.0, -2.5]], device=dev)
@@ -270,7 +302,7 @@ if __name__ == "__main__":
 
     # 4. Gradients reach trunks, branch, AND every gate projection
     loss = sum(F.mse_loss(preds[l], torch.randn_like(preds[l]))
-               for l in range(4)) / 4.0
+               for l in range(3)) / 3.0
     loss.backward()
     dead = [n for n, p in m.named_parameters()
             if p.grad is None or p.grad.abs().sum() == 0]
@@ -285,23 +317,23 @@ if __name__ == "__main__":
     total_c2f = sum(p.numel() for p in m_c2f.parameters())
     ps = m_c2f(torch.randn(2, 2))
     assert [tuple(p.shape) for p in ps] == [
-        (2, 384, 4), (2, 384, 12), (2, 1536, 12), (2, 6144, 12)]
+        (2, 1536, 4), (2, 1536, 12), (2, 6144, 12)]
     print(f"c2f ok ({total_c2f:,} params)")
 
-    # 6. learnable_act variant: +36 params (4 branch GELUs x 5 scalars +
-    # 16 SineLayers x 1 log_omega), a1=0 start, forward shapes,
-    # hidden-state export, gradient flow
-    m_la = WIENFusionDeepONet(use_c2f=False, learnable_act=True)
+    # 6. learnable_act (the default): +32 params (4 branch GELUs x 5
+    #    scalars + 12 SineLayers x 1 log_omega) -> 1,003,212 total, a1=0
+    #    start, forward shapes, hidden-state export, gradient flow
+    m_la = WIENFusionDeepONet(use_c2f=False)
     total_la = sum(p.numel() for p in m_la.parameters())
-    assert total_la == 998843 + 36, total_la
-    assert sum(1 for n, _ in m_la.named_parameters() if n.endswith("log_omega")) == 16
+    assert total_la == 1003212, total_la
+    assert sum(1 for n, _ in m_la.named_parameters() if n.endswith("log_omega")) == 12
     preds = m_la(torch.randn(2, 2))
     assert [tuple(p.shape) for p in preds] == [
-        (2, 384, 4), (2, 384, 12), (2, 1536, 12), (2, 6144, 12)]
+        (2, 1536, 4), (2, 1536, 12), (2, 6144, 12)]
     _, hiddens = m_la._branch_hidden_states(torch.randn(3, 2))
     assert len(hiddens) == 4 and hiddens[0].shape == (3, 192)
     loss = sum(F.mse_loss(preds[l], torch.randn_like(preds[l]))
-               for l in range(4)) / 4.0
+               for l in range(3)) / 3.0
     loss.backward()
     la_params = [n for n, _ in m_la.named_parameters()
                  if ".base" not in n and n.startswith("branch_net.")

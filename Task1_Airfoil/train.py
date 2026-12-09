@@ -41,7 +41,8 @@ def get_args():
     parser.add_argument('--lr', type=float, default=1e-3, help='Learning rate')
     parser.add_argument('--data_path', type=str, default=None,
                         help='Path to dataset (default: <repo>/data/airfoil_unified_128x128.pt)')
-    parser.add_argument('--save_dir', type=str, default='./checkpoints', help='Directory to save models')
+    parser.add_argument('--save_dir', type=str, default=None,
+                        help='Directory to save models (default: output/<model>)')
     parser.add_argument('--use_c2f', action=argparse.BooleanOptionalAction,
                         default=False,
                         help='WIEN models: coarse-to-fine conditioning (hardwired detach); Task1 optimum is noc2f for both wien models')
@@ -50,9 +51,8 @@ def get_args():
     parser.add_argument('--curriculum', action=argparse.BooleanOptionalAction,
                         default=False,
                         help='wien_deeponet: symmetric coarse->fine glide of the per-level loss weights')
-    parser.add_argument('--learnable_act', action=argparse.BooleanOptionalAction,
-                        default=False,
-                        help='wien_fusion_deeponet: learnable branch/trunk activations (995,327 params)')
+    parser.add_argument('--seed', type=int, default=42,
+                        help='Global RNG seed (model init + batch shuffle); the 80/20 data split generator stays fixed at 42 so the protocol never moves')
     args = parser.parse_args()
     if args.data_path is None:
         # Resolve relative to this script, so the default works from any CWD
@@ -69,8 +69,9 @@ def main():
     args = get_args()
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
-    # Fix random seeds for reproducibility
-    seed = 42
+    # Fix random seeds for reproducibility. The data split (below) keeps its
+    # own fixed generator at 42, so --seed varies only init + batch order.
+    seed = args.seed
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
@@ -81,8 +82,8 @@ def main():
 
     print(f"Starting Task I Training | Model: {args.model.upper()} | Device: {device}")
 
-    # 1. Automatically create directory for saving model weights
-    args.save_dir = os.path.join('output', args.model)
+    # 1. Save to output/<model>/ unless --save_dir overrides (seed-run dirs)
+    args.save_dir = args.save_dir or os.path.join('output', args.model)
     os.makedirs(args.save_dir, exist_ok=True)
     save_path = os.path.join(args.save_dir, f"best_model.pth")
 
@@ -183,11 +184,15 @@ def main():
                              curriculum=args.curriculum, wavelet=args.wavelet,
                              grid_shapes=tuple(wien_cache['shapes']))
     elif args.model == 'wien_fusion_deeponet':
-        # Layerwise residual branch->trunk fusion (zero-init gates);
-        # 995,227 params (noc2f), 999,495 with c2f, 995,263 + --learnable_act
-        model = WIENFusionDeepONet(branch_dim=674, basis=32, trunk_widths=(24, 41, 103, 239),
+        # Layerwise residual branch->trunk fusion (zero-init gates), FLAT
+        # trunk ladder (per-level params equalized ~79.6k; the old ~4x
+        # coarse->fine ladder (24,41,103,239) starves the coarse levels:
+        # haar+lact flat 0.01582 vs ladder 0.01622, 2026-12-07 ablation).
+        # learnable_act is a model-level constructor arg (class default
+        # True since 2026-12-09; the CLI flag was removed): noc2f+lact
+        # 1,000,016 params (the defaults), 1,003,096 with c2f
+        model = WIENFusionDeepONet(branch_dim=674, basis=32, trunk_widths=(142, 110, 110, 110),
                                     trunk_layers=4, use_c2f=args.use_c2f, learnable_omega=False,
-                                    learnable_act=args.learnable_act,
                                     wavelet=args.wavelet,
                                     grid_shapes=tuple(wien_cache['shapes']))
 

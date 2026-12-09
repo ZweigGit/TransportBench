@@ -43,7 +43,18 @@ LEVEL_SHAPES_192_DB2 = ((18, 26), (18, 26), (34, 50), (65, 97))
 LEVEL_SHAPES_192_DB6 = ((25, 33), (25, 33), (40, 56), (69, 101))
 EXPECTED_SHAPES = {"haar": LEVEL_SHAPES_192_HAAR, "db2": LEVEL_SHAPES_192_DB2,
                    "db4": LEVEL_SHAPES_192_DB4, "db6": LEVEL_SHAPES_192_DB6}
+# J=2 on 128x192 (coarse->fine, measured with one DWT; IDWT size-exact):
+# LL2 is the J=3 second-coarsest shape, so the two coarsest J=2 bands share it.
+LEVEL_SHAPES_192_HAAR_J2 = ((32, 48), (32, 48), (64, 96))
+LEVEL_SHAPES_192_DB2_J2 = ((34, 50), (34, 50), (65, 97))
+LEVEL_SHAPES_192_DB4_J2 = ((37, 53), (37, 53), (67, 99))
+LEVEL_SHAPES_192_DB6_J2 = ((40, 56), (40, 56), (69, 101))
+EXPECTED_SHAPES_J2 = {"haar": LEVEL_SHAPES_192_HAAR_J2,
+                      "db2": LEVEL_SHAPES_192_DB2_J2,
+                      "db4": LEVEL_SHAPES_192_DB4_J2,
+                      "db6": LEVEL_SHAPES_192_DB6_J2}
 # Coefficients per query point per level: low = C, high = 3 subbands x C.
+# (4,) + (12,) * J; OUT_DIMS below is the J=3 instance, kept for imports.
 OUT_DIMS = (4, 12, 12, 12)
 
 
@@ -146,7 +157,7 @@ class WIENDeepONet(nn.Module):
         self.basis = basis
         self.first_omega = first_omega
         self.c2f_cond = c2f_cond
-        self.out_dims = OUT_DIMS  # fixed by C=4 and 3 DWT subbands
+        self.out_dims = (4,) + (12,) * J  # low band C, high bands 3 subbands x C
         # Curriculum (optional): per-level coefficient-loss weights glide
         # from coarse-heavy (w_l ~ r^(3-l)) at progress=0 to uniform at
         # progress=0.5 to fine-heavy (mirror) at progress=1.
@@ -430,7 +441,8 @@ def build_or_load_coef_cache(data_path, cache_path, wavelet="haar", J=3,
     with torch.no_grad():
         Yl0, Yh0 = dwt(torch.zeros(1, 1, H, W, device=device))
     shapes = [tuple(t.shape[-2:]) for t in [Yl0] + Yh0[::-1]]  # coarse->fine
-    assert tuple(shapes) == EXPECTED_SHAPES[wavelet], shapes
+    expected = EXPECTED_SHAPES if J == 3 else EXPECTED_SHAPES_J2
+    assert tuple(shapes) == expected[wavelet], shapes
     o_ls = [4] + [12] * J
     targets = [torch.empty(N, sh[0] * sh[1], o)
                for sh, o in zip(shapes, o_ls)]
