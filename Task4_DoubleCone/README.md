@@ -51,6 +51,7 @@ Train with Fourier Feature injection:
 ```bash
 python train.py --model unet --lr 1e-3 --use_fourier
 ```
+`wien_fusion_deeponet` (coefficient-domain training, grid-native) adds `--levels {2,3,4}` and `--wavelet {haar,db2,db4}`; the scored configuration is the defaults (2, haar).
 
 ## 🏆 Performance Overview (Pressure Field Rel $L_2$ Error)
 The results shatter the myth that explicit high-frequency injection is a universal cure. **Local receptive fields (U-Net) naturally dominate sharp shock capturing**, while Fourier injection acts as a double-edged sword, triggering severe Gibbs phenomena or non-physical noise in global models.

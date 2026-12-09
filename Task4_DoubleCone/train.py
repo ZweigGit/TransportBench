@@ -26,6 +26,7 @@ from model_mwavelet_deeponet import MwaveletDeepONet
 from model_wavelet_deeponet import WaveletDeepONet
 from model_residual_fusion_wavelet_deeponet import Residual_Fusion_Wavelet_DeepONet
 from model_fusion_wavelet_deeponet import Fusion_Wavelet_DeepONet
+from model_wien_fusion_deeponet import WIENFusionDeepONet, WienFusionGrid
 
 class GridAdapter(nn.Module):
     """Grid [B,5,H,W] interface for (branch, trunk) coordinate DeepONet variants:
@@ -50,7 +51,7 @@ class GridAdapter(nn.Module):
 
 def get_args():
     parser = argparse.ArgumentParser(description="Universal Golden Protocol Training Script")
-    parser.add_argument('--model', type=str, required=True, choices=['ae', 'deeponet', 'fno', 'pt', 'unet', 'vit', 'hyperdeeponet', 'mscale_deeponet', 'hyper_mscale_deeponet', 'c_hyperdeeponet', 'c_hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'mr_deeponet', 'wavelet_deeponet', 'mwavelet_deeponet', 'residual_fusion_wavelet_deeponet', 'fusion_wavelet_deeponet'])
+    parser.add_argument('--model', type=str, required=True, choices=['ae', 'deeponet', 'fno', 'pt', 'unet', 'vit', 'hyperdeeponet', 'mscale_deeponet', 'hyper_mscale_deeponet', 'c_hyperdeeponet', 'c_hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'mr_deeponet', 'wavelet_deeponet', 'mwavelet_deeponet', 'residual_fusion_wavelet_deeponet', 'fusion_wavelet_deeponet', 'wien_fusion_deeponet'])
     parser.add_argument('--data_path', type=str, default='../data/double_cone_dataset.pt')
     parser.add_argument('--batch_size', type=int, default=9)
     parser.add_argument('--epochs', type=int, default=2500)
@@ -62,6 +63,10 @@ def get_args():
                         help='Replace duplicate-param train labels by group mean')
     parser.add_argument('--best_after', type=int, default=1000,
                         help='Start tracking/saving the best checkpoint after this epoch')
+    parser.add_argument('--levels', type=int, default=2, choices=[2, 3, 4],
+                        help='wien_fusion_deeponet: DWT levels J (2 is the scored config)')
+    parser.add_argument('--wavelet', type=str, default='haar', choices=['haar', 'db2', 'db4'],
+                        help='wien_fusion_deeponet: DWT basis (haar is the scored config)')
     return parser.parse_args()
 
 def build_model(model_name, use_fourier, ctx=None):
@@ -125,6 +130,18 @@ def build_model(model_name, use_fourier, ctx=None):
                                                                                  hidden_dim=259, trunk_hidden=259,
                                                                                  num_outputs=4, depth=5,
                                                                                  basis_size=128, w0=3.0, s0=3.0)
+    # WIEN-Fusion: per-level SIREN trunks over a DWT pyramid of the (17,384)
+    # grid, layerwise branch->trunk fusion gates, coefficient-domain loss.
+    # Grid-native interface (no GridAdapter); trunk widths per J, ~1M budget
+    # (J=2 is the scored config, the others are sweep knobs)
+    elif model_name == 'wien_fusion_deeponet':
+        widths = {2: (194, 160, 160), 3: (142, 110, 110, 110),
+                  4: (120, 100, 100, 100, 100)}[(ctx or {}).get('levels', 2)]
+        inner = WIENFusionDeepONet(branch_dim=npar, trunk_widths=widths,
+                                   wavelet=(ctx or {}).get('wavelet', 'haar'),
+                                   J=(ctx or {}).get('levels', 2),
+                                   use_c2f=False, learnable_act=True)
+        return WienFusionGrid(inner, (ctx or {}).get('vac'))
 def x_data_npar(loader):
     """n_param from the loader's x tensors (tensors[0])."""
     return loader.dataset.tensors[0].shape[1] - 2
@@ -142,8 +159,10 @@ def main():
     # Coordinate-based DeepONet variants, wrapped behind the grid image interface
     # so they train with the same curriculum-weighted MSE as grid models
     coord_models = {'hyperdeeponet', 'mscale_deeponet', 'hyper_mscale_deeponet', 'c_hyperdeeponet', 'c_hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'mr_deeponet', 'wavelet_deeponet', 'mwavelet_deeponet', 'residual_fusion_wavelet_deeponet', 'fusion_wavelet_deeponet'}
+    # Grid-native models already speak the [B, C, H, W] interface (no adapter)
+    grid_native = {'wien_fusion_deeponet'}
     # Coord variants have no Fourier option: no _fourier suffix in run names
-    fourierless = coord_models
+    fourierless = coord_models | grid_native
     fourier_suffix = "" if args.model in fourierless else ("_fourier" if use_fourier else "_nofourier")
 
     # Per-model output subdirectory, aligned with Task I convention
@@ -168,12 +187,21 @@ def main():
     vac = vac.to(device)
 
     ctx = None
-    if args.model in coord_models | {'deeponet', 'ae', 'fno', 'pt', 'unet', 'vit'}:
+    if args.model in coord_models | grid_native | {'deeponet', 'ae', 'fno', 'pt', 'unet', 'vit'}:
         # parameter channels follow the dataset (coords + N params)
         ctx = {'n_param': x_data_npar(train_loader)}
+    if args.model == 'wien_fusion_deeponet':
+        ctx['vac'] = vac
+        ctx['levels'] = args.levels
+        ctx['wavelet'] = args.wavelet
     model = build_model(args.model, use_fourier, ctx).to(device)
     if args.model in coord_models:
         model = GridAdapter(model).to(device)
+    if getattr(model, 'uses_target', False):
+        # coefficient normalization stats from the TRAIN split only; the
+        # loader yields RAW y (encoding happens in the batch loop), so
+        # encode the whole batch before fitting
+        model.fit_coeff_stats(y_norm.encode(torch.cat([y for _, y in train_loader])))
 
     # Complex params count as 2 real dof (wavelet_deeponet trunk)
     log(f"Model Parameters: {sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters()) / 1e6:.2f} M")
@@ -211,17 +239,24 @@ def main():
             y_enc = y_norm.encode(y)
 
             optimizer.zero_grad()
-            out_enc = model(x_enc)
-            # MSE loss weight matrix (paper Eq. 14) with spatial curriculum
-            raw_loss = loss_fn(out_enc, y_enc)
-            w = torch.ones_like(raw_loss)
-            w[:, :, 2, :] = w_wall      # Wall
-            w[:, :, 1, :] = w_near      # Near-wall
-            w[:, :, 3, :] = w_near      # Near-wall
-            w[:, 3, :, :] *= w_p        # Pressure channel augmentation
-            w[:, :, vac] = 0.0          # Vacuum filler cells are not targets
+            # target-conditioned models (wien_fusion_deeponet) take y for
+            # coefficient supervision; the prediction chain never sees it
+            out_enc = model(x_enc, y_enc) if getattr(model, 'uses_target', False) else model(x_enc)
+            if getattr(model, 'coef_loss_only', False):
+                # coefficient-domain training loss; the field output exists
+                # for eval and model selection, not for the loss
+                loss = model.coef_loss
+            else:
+                # MSE loss weight matrix (paper Eq. 14) with spatial curriculum
+                raw_loss = loss_fn(out_enc, y_enc)
+                w = torch.ones_like(raw_loss)
+                w[:, :, 2, :] = w_wall      # Wall
+                w[:, :, 1, :] = w_near      # Near-wall
+                w[:, :, 3, :] = w_near      # Near-wall
+                w[:, 3, :, :] *= w_p        # Pressure channel augmentation
+                w[:, :, vac] = 0.0          # Vacuum filler cells are not targets
 
-            loss = (raw_loss * w).sum() / w.sum()
+                loss = (raw_loss * w).sum() / w.sum()
             inner = getattr(model, 'm', model)
             if getattr(inner, 'lap', False):
                 loss = loss + inner.lap_weight * inner.graph_lap_loss()
@@ -270,7 +305,9 @@ def main():
             torch.save({
                 'model_state': model.state_dict(),
                 'config': {'use_fourier': use_fourier,
-                           'n_param': (ctx or {}).get('n_param', 3)},
+                           'n_param': (ctx or {}).get('n_param', 3),
+                           **({'levels': args.levels, 'wavelet': args.wavelet}
+                              if args.model == 'wien_fusion_deeponet' else {})},
                 'epoch': ep,
                 'best_test_loss': best_test_loss
             }, save_path)
