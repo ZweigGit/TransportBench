@@ -21,7 +21,6 @@ from model_c_hyperdeeponet import c_HyperDeepONet
 from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
 from model_residual_fusion_deeponet_phi import Residual_Fusion_DeepONet_Phi
-from model_wavelet_deeponet import WaveletDeepONet
 from model_wien_deeponet import (WIENDeepONet, build_or_load_coef_cache,
                                  EXPECTED_SHAPES)
 from model_wien_fusion_deeponet import WIENFusionDeepONet
@@ -30,7 +29,7 @@ from data_loader import CylinderDataset
 def get_args():
     parser = argparse.ArgumentParser(description="TransportBench - Task II: Cylinder Flow")
     parser.add_argument('--model', type=str, required=True,
-                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wavelet_deeponet', 'wien_deeponet', 'wien_fusion_deeponet', 'wien_flat4_deeponet'],
+                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wien_deeponet', 'wien_fusion_deeponet'],
                         help='Choose the baseline model')
     parser.add_argument('--epochs', type=int, default=2500, help='Number of training epochs')
     parser.add_argument('--batch_size', type=int, default=48, help='Batch size')
@@ -53,11 +52,6 @@ def get_args():
         here = os.path.dirname(os.path.abspath(__file__))
         args.data_path = os.path.join(here, '..', 'data', 'cylinder_full_225.pt')
     if args.wavelet is None:
-        # Plain wien and fusion default to haar (plain: 0.03264 vs db4
-        # 0.03592; fusion: 2026-12-10 flat3 multi-seed haar 0.01343+/-0.00054
-        # vs db4 0.01313+/-0.00067, Welch t=+0.70 ns -- db4's nominal -2.3%
-        # is inside seed noise, and haar matches the Task1 fusion default).
-        # The flat4 ablation keeps db4.
         if args.model in ('wien_deeponet', 'wien_fusion_deeponet'):
             args.wavelet = 'haar'
         else:
@@ -139,11 +133,6 @@ def main():
         # 1,010,016 params; Phi (B-spline) trunk activation, no trunk sin term
         model = Residual_Fusion_DeepONet_Phi(branch_dim=2, trunk_dim=2, hidden_dim=278, num_outputs=4,
                                              depth=5, activation='GELU')
-    elif args.model == 'wavelet_deeponet':
-        # 989,188 real dof (~0.99M budget, LN-free branch); complex trunk params count as 2
-        model = WaveletDeepONet(branch_dim=2, trunk_dim=2, branch_hidden=256,
-                                trunk_hidden=256, branch_depth=5, trunk_depth=5,
-                                basis_size=128, w0=3.0, s0=3.0)
     elif args.model == 'wien_deeponet':
         # Task1 WIEN port, Task2 domain baked into the defaults. Wavelet
         # switch: EXPECTED_SHAPES[w] (param count is wavelet-independent).
@@ -151,27 +140,7 @@ def main():
                              grid_shapes=EXPECTED_SHAPES[args.wavelet])
     elif args.model == 'wien_fusion_deeponet':
         # Layerwise residual branch->trunk fusion (zero-init gates).
-        # Defaults = the flat3 config (2026-12-08 transplant; wavelet haar
-        # since 2026-12-10): J=2 (three bands LL2+J2+J1), flat ladder
-        # (194/160/160, ~139k/trunk), learnable_act, noc2f; 1,003,212
-        # params. 225-protocol RL2E (haar, seeds 42/1/2/3)
-        # 0.01343 +/- 0.00054; the old J=3 geometric ladder default was
-        # 0.01586 (seed 42).
-        # learnable_act is a model-level constructor arg (class default
-        # True; no CLI flag) -- the factory relies on the defaults.
         model = WIENFusionDeepONet(use_c2f=args.use_c2f, wavelet=args.wavelet)
-    elif args.model == 'wien_flat4_deeponet':
-        # Mirror of the Task1 flat ladder: all four levels trained (no
-        # structural zeros), per-level trunk params equalized
-        # (98,372/98,305/98,305/98,305), level 0 one notch wider to offset
-        # its smaller head. learnable_act on, noc2f, db4; 999,131 params.
-        # J=3 passed explicitly (the fusion default is J=2 since the flat3
-        # transplant). Registered as the ablation record for "restore the
-        # J2/J1 bands" (0.01547 vs the fused-J=2 default's 0.01335 db4).
-        model = WIENFusionDeepONet(use_c2f=False, wavelet=args.wavelet, J=3,
-                                   grid_shapes=EXPECTED_SHAPES[args.wavelet],
-                                   trunk_widths=(160, 127, 127, 127),
-                                   learnable_act=True)
 
     model = model.to(device)
     print(f"Model Parameters: {sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters()) / 1e6:.2f} M")

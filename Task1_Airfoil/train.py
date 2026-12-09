@@ -20,12 +20,9 @@ from model_pt import PointTransformerONet
 from model_mscale_deeponet import MscaleDeepONet
 from model_hyperdeeponet import HyperDeepONet
 from model_hyper_mscale_deeponet import HyperMscaleDeepONet
-from model_hyper_wavelet_deeponet import HyperWaveletDeepONet
 from model_c_hyperdeeponet import c_HyperDeepONet
 from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
-from model_wavelet_deeponet import WaveletDeepONet
-from model_mwavelet_deeponet import MwaveletDeepONet
 from model_wien_deeponet import (WIENDeepONet, build_or_load_coef_cache)
 from model_wien_fusion_deeponet import WIENFusionDeepONet
 # Import custom Dataset
@@ -34,7 +31,7 @@ from data_loader import AirfoilDataset
 def get_args():
     parser = argparse.ArgumentParser(description="TransportBench - Task I: Airfoil Flow")
     parser.add_argument('--model', type=str, required=True,
-                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'hyper_wavelet_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'wavelet_deeponet', 'mwavelet_deeponet', 'wien_deeponet', 'wien_fusion_deeponet'],
+                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'wien_deeponet', 'wien_fusion_deeponet'],
                         help='Choose the baseline model')
     parser.add_argument('--epochs', type=int, default=2500, help='Number of training epochs')
     parser.add_argument('--batch_size', type=int, default=32, help='Batch size')
@@ -153,11 +150,6 @@ def main():
     elif args.model == 'hyper_mscale_deeponet':
         model = HyperMscaleDeepONet(branch_dim=674, trunk_dim=2, hidden_dim=67, num_outputs=4,
                                     depth=4, activation='GELU')
-    elif args.model == 'hyper_wavelet_deeponet':
-        # 1,001,311 params (~1.00M budget); trunk weights/biases + log_w0/log_s0 all from branch
-        model = HyperWaveletDeepONet(branch_dim=674, trunk_dim=2, branch_hidden=63,
-                                     trunk_hidden=48, branch_depth=4, trunk_depth=4,
-                                     num_outputs=4, w0=3.0, s0=3.0)
     elif args.model == 'fusion_deeponet':
         # 1,007,000 params (~1.01M budget), branch [674,253,...,253,1012], trunk [2,253,...,253,253]
         model = Fusion_DeepONet(branch_dim=674, trunk_dim=2, hidden_dim=253, num_outputs=4,
@@ -166,17 +158,6 @@ def main():
         # Same 1,007,000 params; branch-to-trunk gate uses 1+skip (residual)
         model = Residual_Fusion_DeepONet(branch_dim=674, trunk_dim=2, hidden_dim=253, num_outputs=4,
                                          depth=5, activation='GELU')
-    elif args.model == 'wavelet_deeponet':
-        # 1,003,608 real dof (~1.00M budget, LN-free branch); complex trunk params count as 2
-        model = WaveletDeepONet(branch_dim=674, trunk_dim=2, branch_hidden=204,
-                                trunk_hidden=256, branch_depth=5, trunk_depth=5,
-                                basis_size=128, w0=3.0, s0=3.0)
-    elif args.model == 'mwavelet_deeponet':
-        # 1,002,436 real dof (~1.00M budget); multi-branch real-Gabor trunk
-        # (w0s=[0,5,10,15], s0=1.0 shared), branch 256/4 as in Task4 port
-        model = MwaveletDeepONet(branch_dim=674, trunk_dim=2, branch_hidden=256,
-                                 trunk_hidden=198, branch_depth=4, trunk_depth=4,
-                                 basis_size=128, s0=2.0, w0s=[0.0, 5.0, 10.0, 15.0])
     elif args.model == 'wien_deeponet':
         # full c2f cascade (detach hardwired) + fixed SIREN omegas
         model = WIENDeepONet(branch_dim=674, basis=32, trunk_widths=(35, 59, 151, 352),
@@ -184,12 +165,7 @@ def main():
                              curriculum=args.curriculum, wavelet=args.wavelet,
                              grid_shapes=tuple(wien_cache['shapes']))
     elif args.model == 'wien_fusion_deeponet':
-        # Layerwise residual branch->trunk fusion (zero-init gates), FLAT
-        # trunk ladder (per-level params equalized ~79.6k; the old ~4x
-        # coarse->fine ladder (24,41,103,239) starves the coarse levels:
-        # haar+lact flat 0.01582 vs ladder 0.01622, 2026-12-07 ablation).
-        # learnable_act is a model-level constructor arg (class default
-        # True since 2026-12-09; the CLI flag was removed): noc2f+lact
+        # Layerwise residual branch->trunk fusion (zero-init gates)
         # 1,000,016 params (the defaults), 1,003,096 with c2f
         model = WIENFusionDeepONet(branch_dim=674, basis=32, trunk_widths=(142, 110, 110, 110),
                                     trunk_layers=4, use_c2f=args.use_c2f, learnable_omega=False,

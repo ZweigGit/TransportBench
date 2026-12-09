@@ -1,15 +1,6 @@
 """
 WIEN-Fusion-DeepONet for Task1: the fresh WIEN-DeepONet with layerwise
 branch-to-trunk fusion in the spirit of Residual_Fusion_DeepONet.
-
-Default trunk widths are FLAT (142, 110, 110, 110): per-level trunk params
-equalized at ~79.6k, level 0 one notch wider to offset its smaller head
-(out 4 vs 12 coefficients). 2026-12-07 ablation: flat ladder = field RL2E
-0.01582 (Task1 best on the current data/protocol) vs the old ~4x
-coarse->fine ladder (24, 41, 103, 239) = 0.01622 with learnable_act --
-the ladder starves the coarse levels where most of the error lives.
-learnable_act defaults to True (2026-12-09, matching Task2; it is a
-model-level constructor arg -- the train.py CLI flag was removed).
 """
 
 import torch
@@ -26,10 +17,7 @@ class LearnableAct(nn.Module):
     """Residual_Fusion_DeepONet's learnable activation, ported verbatim:
 
         act(10*a*z + c) + 10*a1*sin(10*F1*z + c1)
-
-    with one scalar set per layer. a1=0 init: starts as GELU(z + 0.1); the
-    sine branch only grows in if the optimizer wants it. Five params/layer,
-    so the ~1M budget is unchanged for all practical purposes."""
+    """
 
     def __init__(self):
         super().__init__()
@@ -99,12 +87,6 @@ class WIENFusionDeepONet(WIENDeepONet):
                          learnable_omega=learnable_omega,
                          xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax)
 
-        # Port of Residual_Fusion_DeepONet's learnable activation onto the
-        # branch GELU stack, replicating Task2 verbatim. The trunk keeps its
-        # SIREN activation (no side path), but the flag also switches every
-        # trunk omega to learnable, so both streams get tunable nonlinearity
-        # scales. Plain nn.GELU()/fixed omegas have no parameters, so
-        # checkpoints from the non-learnable variant stay load-compatible.
         if learnable_act:
             for i, m in enumerate(self.branch_net):
                 if isinstance(m, nn.GELU):

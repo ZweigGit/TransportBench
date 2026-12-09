@@ -1,25 +1,6 @@
 """
 WIEN-Fusion-DeepONet for Task2: the fresh WIEN-DeepONet with layerwise
 branch-to-trunk fusion in the spirit of Residual_Fusion_DeepONet.
-
-Defaults (since 2026-12-08) are the flat3 configuration -- the transplant
-of the wien_flat3 ablation: wavelet depth J=2 (bands LL2+J2+J1), flat
-trunk ladder (194/160/160; level 0 one notch wider to offset its smaller
-head: 4 vs 12 output coefficients), learnable_act on, noc2f. Wavelet:
-haar since 2026-12-10 -- the flat3 multi-seed sweep found db4's nominal
-edge (0.01313+/-0.00067 vs haar 0.01343+/-0.00054, Welch t=+0.70) inside
-seed noise, and haar matches the Task1 fusion default.
-
-Why: the J=3 oracle split (LL3 70% / J3 18% / J2 13% / J1 5% of the
-field-error energy) plus the flat4/flat3 ablations showed (a) the old
-geometric ladder (27/45/119/274) starved the coarse trunks, which carry
-~88% of the learnable signal, and (b) the two finest J=3 bands are
-unlearnable on Task2. 225-protocol RL2E: flat3 0.01313 +/- 0.00067
-(seeds 42/1/2/3) vs flat4 0.01547 vs the old J=3 ladder default 0.01586
-(seed 42). The wien_flat4_deeponet train.py entry stays registered as the
-ablation record for "restore the J2/J1 bands" (db4-based). The standalone
-flat3/ll3j3/refine model files of this lineage were removed 2026-12-09;
-their checkpoints remain under output/.
 """
 
 import torch
@@ -34,10 +15,7 @@ class LearnableAct(nn.Module):
     """Residual_Fusion_DeepONet's learnable activation, ported verbatim:
 
         act(10*a*z + c) + 10*a1*sin(10*F1*z + c1)
-
-    with one scalar set per layer. a1=0 init: starts as GELU(z + 0.1); the
-    sine branch only grows in if the optimizer wants it. Five params/layer,
-    so the ~1M budget is unchanged for all practical purposes."""
+    """
 
     def __init__(self):
         super().__init__()
@@ -85,12 +63,6 @@ class FusionLevelTrunk(nn.Module):
 
 class WIENFusionDeepONet(WIENDeepONet):
     """WIEN-DeepONet with layerwise residual branch->trunk fusion.
-
-    Trunk widths are smaller than the plain model's: the gate projections
-    (~branch_hidden x width per gated layer) must fit the same ~1M budget.
-    Defaults are the flat3 config (see module docstring); J=3 callers pass
-    trunk_widths/grid_shapes explicitly (see wien_flat4_deeponet in
-    train.py).
     """
 
     def __init__(self, branch_dim=2, basis=32,
@@ -117,13 +89,7 @@ class WIENFusionDeepONet(WIENDeepONet):
                          branch_layers=branch_layers, activation="siren",
                          use_c2f=use_c2f, learnable_omega=learnable_omega,
                          xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax)
-        # Port of Residual_Fusion_DeepONet's learnable activation onto the
-        # branch GELU stack. The trunk keeps its SIREN activation (no sine
-        # bypass -- that would be a double-frequency surgery on the init
-        # spectrum), but the flag also switches every trunk omega to
-        # learnable, so both streams get tunable nonlinearity scales.
-        # Plain nn.GELU()/fixed omegas have no parameters, so checkpoints
-        # from the non-learnable variant stay load-compatible.
+
         if learnable_act:
             for i, m in enumerate(self.branch_net):
                 if isinstance(m, nn.GELU):

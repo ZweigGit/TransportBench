@@ -20,7 +20,6 @@ from model_c_hyperdeeponet import c_HyperDeepONet
 from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
 from model_residual_fusion_deeponet_phi import Residual_Fusion_DeepONet_Phi
-from model_wavelet_deeponet import WaveletDeepONet
 from model_wien_deeponet import (WIENDeepONet, EXPECTED_SHAPES,
                                  EXPECTED_SHAPES_J2)
 from model_wien_fusion_deeponet import WIENFusionDeepONet
@@ -29,7 +28,7 @@ from data_loader import CylinderDataset
 def get_args():
     parser = argparse.ArgumentParser(description="Evaluation Script for Task II: Cylinder Flow")
     parser.add_argument('--model', type=str, required=True,
-                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wavelet_deeponet', 'wien_deeponet', 'wien_fusion_deeponet', 'wien_flat4_deeponet'],
+                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'residual_fusion_deeponet_phi', 'wien_deeponet', 'wien_fusion_deeponet'],
                         help='Choose the baseline model to evaluate')
     parser.add_argument('--data_path', type=str, default=None,
                         help='Path to dataset (default: <repo>/data/cylinder_full_2400.pt)')
@@ -104,11 +103,6 @@ def main():
         # 1,010,016 params; Phi (B-spline) trunk activation, no trunk sin term
         model = Residual_Fusion_DeepONet_Phi(branch_dim=2, trunk_dim=2, hidden_dim=278, num_outputs=4,
                                              depth=5, activation='GELU')
-    elif args.model == 'wavelet_deeponet':
-        # 991,748 real dof (~1.00M budget); complex trunk params count as 2
-        model = WaveletDeepONet(branch_dim=2, trunk_dim=2, branch_hidden=256,
-                                trunk_hidden=256, branch_depth=5, trunk_depth=5,
-                                basis_size=128, w0=3.0, s0=3.0)
     elif args.model.startswith('wien_'):
         # Config lives in the defaults; infer use_c2f (level-1 trunk input
         # width), the wavelet (grid_0 size: haar 384 vs db4 660),

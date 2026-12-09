@@ -16,12 +16,9 @@ from model_pt import PointTransformerONet
 from model_mscale_deeponet import MscaleDeepONet
 from model_hyperdeeponet import HyperDeepONet
 from model_hyper_mscale_deeponet import HyperMscaleDeepONet
-from model_hyper_wavelet_deeponet import HyperWaveletDeepONet
 from model_c_hyperdeeponet import c_HyperDeepONet
 from model_fusion_deeponet import Fusion_DeepONet
 from model_residual_fusion_deeponet import Residual_Fusion_DeepONet
-from model_wavelet_deeponet import WaveletDeepONet
-from model_mwavelet_deeponet import MwaveletDeepONet
 from model_wien_deeponet import WIENDeepONet
 from model_wien_fusion_deeponet import WIENFusionDeepONet
 from data_loader import AirfoilDataset
@@ -29,7 +26,7 @@ from data_loader import AirfoilDataset
 def get_args():
     parser = argparse.ArgumentParser(description="Evaluation Script for Task I: Airfoil Flow")
     parser.add_argument('--model', type=str, required=True,
-                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'hyper_wavelet_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'wavelet_deeponet', 'mwavelet_deeponet', 'wien_deeponet', 'wien_fusion_deeponet'],
+                        choices=['deeponet', 'fno', 'unet', 'vit', 'ae', 'pt', 'mscale_deeponet', 'hyperdeeponet', 'c_hyperdeeponet', 'hyper_mscale_deeponet', 'fusion_deeponet', 'residual_fusion_deeponet', 'wien_deeponet', 'wien_fusion_deeponet'],
                         help='Choose the baseline model to evaluate')
     parser.add_argument('--data_path', type=str, default=None,
                         help='Path to dataset (default: <repo>/data/airfoil_unified_128x128.pt)')
@@ -99,11 +96,6 @@ def main():
     elif args.model == 'hyper_mscale_deeponet':
         model = HyperMscaleDeepONet(branch_dim=674, trunk_dim=2, hidden_dim=67, num_outputs=4,
                                     depth=4, activation='GELU')
-    elif args.model == 'hyper_wavelet_deeponet':
-        # 1,001,311 params (~1.00M budget); trunk weights/biases + log_w0/log_s0 all from branch
-        model = HyperWaveletDeepONet(branch_dim=674, trunk_dim=2, branch_hidden=63,
-                                     trunk_hidden=48, branch_depth=4, trunk_depth=4,
-                                     num_outputs=4, w0=3.0, s0=3.0)
     elif args.model == 'fusion_deeponet':
         # 1,007,000 params (~1.01M budget), branch [674,253,...,253,1012], trunk [2,253,...,253,253]
         model = Fusion_DeepONet(branch_dim=674, trunk_dim=2, hidden_dim=253, num_outputs=4,
@@ -112,17 +104,6 @@ def main():
         # Same 1,007,000 params; branch-to-trunk gate uses 1+skip (residual)
         model = Residual_Fusion_DeepONet(branch_dim=674, trunk_dim=2, hidden_dim=253, num_outputs=4,
                                          depth=5, activation='GELU')
-    elif args.model == 'wavelet_deeponet':
-        # 1,005,648 real dof (~1.01M budget); complex trunk params count as 2
-        model = WaveletDeepONet(branch_dim=674, trunk_dim=2, branch_hidden=204,
-                                trunk_hidden=256, branch_depth=5, trunk_depth=5,
-                                basis_size=128, w0=3.0, s0=3.0)
-    elif args.model == 'mwavelet_deeponet':
-        # 1,002,436 real dof (~1.00M budget); multi-branch real-Gabor trunk
-        # (w0s=[0,5,10,15], s0=1.0 shared), branch 256/4 as in Task4 port
-        model = MwaveletDeepONet(branch_dim=674, trunk_dim=2, branch_hidden=256,
-                                 trunk_hidden=198, branch_depth=4, trunk_depth=4,
-                                 basis_size=128, s0=1.0, w0s=[0.0, 5.0, 10.0, 15.0])
     elif args.model == 'wien_deeponet':
         probe = torch.load(ckpt_path, map_location='cpu')
         use_c2f = probe['trunks.1.net.0.linear.weight'].shape[1] != 2
