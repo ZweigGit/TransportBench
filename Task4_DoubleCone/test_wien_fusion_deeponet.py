@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import torch
 import torch.nn.functional as F
 
-from model_wien_fusion_deeponet import WIENDeepONet, WIENFusionDeepONet
+from model_wien_fusion_deeponet import WIENDeepONet, WIENFusionDeepONet, WienFusionGrid
 from wavelet_haar import dwt2_stack, harmonic_fill, harmonic_fill_operator
 
 
@@ -223,6 +223,39 @@ def check_state_dict_roundtrip():
     print("10. strict state_dict roundtrip with vac=None; predictions identical")
 
 
+def check_dwt_roundtrip():
+    # 11. backend pin: dwt2_stack -> idwt2_stack reconstructs (17, 384)
+    #     exactly through the ragged odd-side padding (never 18 rows)
+    from wavelet_haar import idwt2_stack
+    torch.manual_seed(8)
+    x = torch.randn(3, 4, 17, 384)
+    A, Ds, hw = dwt2_stack(x, 2, 'haar')
+    rec = idwt2_stack(A, Ds, hw, 'haar')
+    assert rec.shape == (3, 4, 17, 384), tuple(rec.shape)
+    err = (rec - x).abs().max().item()
+    assert err < 1e-5, err
+    print(f"11. haar DWT/IDWT roundtrip on (17,384): max err {err:.2e}")
+
+
+def check_target_field_glue():
+    # 12. glue pin: the target path and the field path are exact inverses
+    #     through the same buffers — predict_bands(coef_targets(y)) must
+    #     reproduce harmonic_fill(y); a swapped subband or a K/C-order
+    #     drift between _flatten_band and to_band breaks this
+    torch.manual_seed(9)
+    vac = _synthetic_vac()
+    w = WienFusionGrid(WIENFusionDeepONet(use_c2f=False), vac)
+    y = torch.randn(2, 4, 17, 384)
+    w.fit_coeff_stats(torch.randn(5, 4, 17, 384))
+    with torch.no_grad():
+        rec = w.m.predict_bands(w.coef_targets(y))
+        ref = harmonic_fill(y, w.fill_M, w.vac)
+    err = (rec - ref).abs().max().item()
+    assert err < 1e-5, err
+    print(f"12. target/field glue: predict_bands(coef_targets(y)) == fill(y) "
+          f"(max err {err:.2e})")
+
+
 if __name__ == "__main__":
     check_param_budget()
     check_zero_init_identity()
@@ -233,4 +266,6 @@ if __name__ == "__main__":
     check_wrapper_composition()
     check_coef_loss_path()
     check_state_dict_roundtrip()
-    print("CHECKS 1-10 PASSED")
+    check_dwt_roundtrip()
+    check_target_field_glue()
+    print("CHECKS 1-12 PASSED")
